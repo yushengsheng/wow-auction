@@ -1,0 +1,643 @@
+"""Targeted Windows background messages and read-only addon telemetry."""
+from __future__ import annotations
+
+import contextlib
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import uuid
+import zlib
+
+from memory_bridge import MemoryBridgeError, MemoryFramePending, MemoryReader
+
+
+class BridgeError(RuntimeError):
+    pass
+
+
+class FocusError(BridgeError):
+    pass
+
+
+class ProcessChanged(BridgeError):
+    """The previous read-only process handle cannot be reused."""
+
+
+class BridgeTimeout(BridgeError):
+    pass
+
+
+class InputBusy(BridgeError):
+    """User input owns the UI; the requested input has not been sent."""
+
+
+class SnapshotUnavailable(BridgeError):
+    """A bounded passive read did not observe a new authenticated frame."""
+
+
+class InputStopped(BridgeError):
+    pass
+
+
+class ControllerLock:
+    """Only one live desktop controller may own the shared journal and input lane."""
+
+    def __init__(self):
+        if os.name != "nt":
+            raise BridgeError("桌面控制器仅支持 Windows")
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        self.kernel32.CreateMutexW.restype = wintypes.HANDLE
+        self.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel32.CloseHandle.restype = wintypes.BOOL
+        self.kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        self.kernel32.ReleaseMutex.restype = wintypes.BOOL
+        self.handle = self.kernel32.CreateMutexW(None, True, "Local\\WoWAuctionAssistDesktopController_v1")
+        if not self.handle:
+            raise BridgeError("无法建立桌面控制器互斥锁")
+        if ctypes.get_last_error() == 183:
+            self.kernel32.CloseHandle(self.handle)
+            self.handle = None
+            raise BridgeError("已有拍卖助手控制器运行；请先关闭它，再使用 GUI 或 CLI")
+
+    def close(self):
+        if self.handle:
+            self.kernel32.ReleaseMutex(self.handle)
+            self.kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+
+VK_CONTROL, VK_SHIFT = 0x11, 0x10
+VK_F8, VK_F9, VK_F10, VK_F12 = 0x77, 0x78, 0x79, 0x7B
+VK_C, VK_V, VK_ESCAPE, VK_RETURN, VK_SPACE = 0x43, 0x56, 0x1B, 0x0D, 0x20
+CF_UNICODETEXT, GMEM_MOVEABLE = 13, 2
+# Windows synthesizes ANSI/OEM text and locale alongside Unicode text.
+TEXT_CLIPBOARD_FORMATS = frozenset({1, 7, CF_UNICODETEXT, 16})
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+KEYEVENTF_KEYUP = 2
+ULONG_PTR = ctypes.c_size_t
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ULONG_PTR)]
+
+
+class F12Listener:
+    """Latch only F12 key-down; every keyboard event continues to the next hook."""
+
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN, WM_QUIT = 13, 0x0100, 0x0104, 0x0012
+
+    def __init__(self, stop: threading.Event):
+        self.stop = stop
+        self.latched = threading.Event()
+        self.state_lock = threading.Lock()
+        self.generation = 0
+        self.ready = threading.Event()
+        self.closing = threading.Event()
+        self.error = ""
+        self.thread_id = 0
+        self.hook = None
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        signatures = [
+            (self.user32.SetWindowsHookExW, [ctypes.c_int, self.HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD], wintypes.HANDLE),
+            (self.user32.CallNextHookEx, [wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM], ctypes.c_ssize_t),
+            (self.user32.UnhookWindowsHookEx, [wintypes.HANDLE], wintypes.BOOL),
+            (self.user32.PeekMessageW, [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT], wintypes.BOOL),
+            (self.user32.GetMessageW, [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT], ctypes.c_int),
+            (self.user32.TranslateMessage, [ctypes.POINTER(wintypes.MSG)], wintypes.BOOL),
+            (self.user32.DispatchMessageW, [ctypes.POINTER(wintypes.MSG)], ctypes.c_ssize_t),
+            (self.user32.PostThreadMessageW, [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM], wintypes.BOOL),
+            (self.kernel32.GetCurrentThreadId, [], wintypes.DWORD),
+            (self.kernel32.GetModuleHandleW, [wintypes.LPCWSTR], wintypes.HMODULE),
+        ]
+        for function, args, result in signatures:
+            function.argtypes, function.restype = args, result
+        self.callback = self.HOOKPROC(self._callback)
+        self.thread = threading.Thread(target=self._run, name="WAA-F12-listener", daemon=True)
+        self.thread.start()
+        if not self.ready.wait(3):
+            self.close()
+            raise BridgeError("F12 停止监听启动超时，未允许输入")
+        if self.error or not self.thread.is_alive():
+            self.close()
+            raise BridgeError(self.error or "F12 停止监听未能启动，未允许输入")
+
+    def _callback(self, code, message, pointer):
+        try:
+            if code >= 0 and message in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN):
+                key = ctypes.cast(pointer, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents.vkCode
+                if key == VK_F12:
+                    with self.state_lock:
+                        self.generation += 1
+                        self.latched.set()
+                        self.stop.set()
+        except Exception:
+            self.error = "F12 停止监听异常，输入已停止"
+            self.stop.set()
+        # Never suppress, log, or retain any other key.
+        return self.user32.CallNextHookEx(self.hook, code, message, pointer)
+
+    def _run(self):
+        try:
+            self.thread_id = self.kernel32.GetCurrentThreadId()
+            message = wintypes.MSG()
+            self.user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
+            if self.closing.is_set():
+                return
+            module = self.kernel32.GetModuleHandleW(None)
+            self.hook = self.user32.SetWindowsHookExW(self.WH_KEYBOARD_LL, self.callback, module, 0)
+            if not self.hook:
+                raise BridgeError("无法建立 F12 停止监听，未允许输入")
+            self.ready.set()
+            while not self.closing.is_set():
+                result = self.user32.GetMessageW(ctypes.byref(message), None, 0, 0)
+                if result == -1:
+                    raise BridgeError("F12 停止监听消息循环失败，输入已停止")
+                if result == 0:
+                    break
+                self.user32.TranslateMessage(ctypes.byref(message))
+                self.user32.DispatchMessageW(ctypes.byref(message))
+        except Exception as exc:
+            self.error = str(exc) if isinstance(exc, BridgeError) else "F12 停止监听异常，输入已停止"
+            self.stop.set()
+        finally:
+            if self.hook:
+                if not self.user32.UnhookWindowsHookEx(self.hook):
+                    self.error = "F12 停止监听注销失败"
+                    self.stop.set()
+                self.hook = None
+            if not self.closing.is_set():
+                self.error = self.error or "F12 停止监听意外退出，输入已停止"
+                self.stop.set()
+            self.ready.set()
+
+    def pressed(self) -> bool:
+        if self.error or not self.thread.is_alive():
+            self.stop.set()
+            raise BridgeError(self.error or "F12 停止监听已退出，未允许输入")
+        return self.latched.is_set()
+
+    def request_token(self) -> int:
+        self.pressed()
+        with self.state_lock:
+            return self.generation
+
+    def begin_request(self, generation: int, resume: bool):
+        self.pressed()
+        with self.state_lock:
+            if generation != self.generation:
+                raise InputStopped("请求提交后已停止或修改规则，旧请求已取消")
+            if self.latched.is_set() and not resume:
+                raise InputStopped("F12 紧急停止已锁存，自动收尾不能恢复输入")
+            if resume:
+                self.latched.clear()
+                self.stop.clear()
+            elif self.stop.is_set():
+                raise InputStopped("输入已停止，自动收尾不能恢复输入")
+
+    def cancel_requests(self):
+        with self.state_lock:
+            self.generation += 1
+            self.stop.set()
+
+    def close(self):
+        self.closing.set()
+        if self.thread.is_alive() and self.thread_id:
+            self.user32.PostThreadMessageW(self.thread_id, self.WM_QUIT, 0, 0)
+        if self.thread is not threading.current_thread():
+            self.thread.join(timeout=3)
+        if self.thread.is_alive():
+            self.stop.set()
+            raise BridgeError("F12 停止监听未在退出时限内结束")
+
+
+def canonical_game_path(value: str | Path) -> str:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise BridgeError("游戏路径必须为绝对路径")
+    path = path.resolve()
+    tail = tuple(part.casefold() for part in path.parts[-2:])
+    if tail != ("_forever_", "wow.exe"):
+        raise BridgeError("仅支持无限版本的 _forever_\\Wow.exe")
+    return os.path.normcase(str(path))
+
+
+def find_game_exe() -> str:
+    from addon_installer import discover_clients
+
+    found = list(dict.fromkeys(canonical_game_path(client.executable) for client in discover_clients()))
+    if len(found) != 1:
+        raise BridgeError("未找到唯一无限客户端，请在“安装插件”中选择客户端，或用 --game-exe 指定完整路径")
+    return found[0]
+
+
+class WindowsBridge:
+    """Background-only messages and framed telemetry; no global input or clipboard."""
+
+    ACTION_KEY, COMMAND_KEY = 0x75, 0x76  # This client's verified F6/F7 mapping.
+    ZERO_KEY, ONE_KEY, COMMIT_KEY = 0x78, 0x79, 0x7A  # F9/F10/F11; F12 stays emergency stop.
+    WM_ACTIVATEAPP, WM_KEYDOWN, WM_KEYUP, WM_CHAR = 0x001C, 0x0100, 0x0101, 0x0102
+
+    def __init__(self, game_exe: str, stop: threading.Event | None = None, emergency: F12Listener | None = None):
+        if os.name != 'nt':
+            raise BridgeError('后台桥仅支持 Windows')
+        self.game_exe = canonical_game_path(game_exe)
+        if not Path(self.game_exe).is_file():
+            raise BridgeError('指定游戏程序不存在')
+        from addon_installer import InstallerError, inspect_client
+        try:
+            inspect_client(self.game_exe)
+        except InstallerError as exc:
+            raise BridgeError(str(exc)) from exc
+        self.stop = stop or threading.Event()
+        self.user32 = ctypes.WinDLL('user32', use_last_error=True)
+        self.kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        self._closed = False
+        self._owns_emergency = emergency is None
+        self._reader = None
+        self._target = None
+        self._last_frame = None
+        self.last_read_stats = {}
+        self._read_totals = None
+        self.action_key, self.command_key = self.ACTION_KEY, self.COMMAND_KEY
+        self.zero_key, self.one_key, self.commit_key = self.ZERO_KEY, self.ONE_KEY, self.COMMIT_KEY
+        self._bind()
+        self.emergency = emergency or F12Listener(self.stop)
+
+    def _bind(self):
+        u, k = self.user32, self.kernel32
+        self.WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        signatures = [
+            (u.EnumWindows, [self.WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL),
+            (u.IsWindowVisible, [wintypes.HWND], wintypes.BOOL),
+            (u.GetForegroundWindow, [], wintypes.HWND),
+            (u.GetWindowThreadProcessId, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+            (u.PostMessageW, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM], wintypes.BOOL),
+            (u.MapVirtualKeyW, [wintypes.UINT, wintypes.UINT], wintypes.UINT),
+            (k.OpenProcess, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+            (k.QueryFullProcessImageNameW, [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+            (k.CloseHandle, [wintypes.HANDLE], wintypes.BOOL),
+        ]
+        for function, args, result in signatures:
+            function.argtypes, function.restype = args, result
+
+    def emergency_pressed(self):
+        return self.emergency.pressed()
+
+    def _check_stop(self):
+        if self._closed:
+            raise InputStopped('后台桥已关闭，未允许输入')
+        if self.emergency_pressed():
+            self.stop.set()
+            raise InputStopped('F12 紧急停止已锁存；请明确点击开始后再恢复')
+        if self.stop.is_set():
+            raise InputStopped('已停止后台操作')
+
+    def close(self):
+        self._closed = True
+        try:
+            if self._reader is not None:
+                self._reader.close()
+                self._reader = None
+        finally:
+            if self._owns_emergency:
+                self.stop.set()
+                self.emergency.close()
+
+    def _process_path(self, pid):
+        handle = self.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not self.kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return None
+            return os.path.normcase(os.path.realpath(buf.value))
+        finally:
+            self.kernel32.CloseHandle(handle)
+
+    def windows(self):
+        found = []
+        @self.WNDENUMPROC
+        def visit(hwnd, _):
+            if self.user32.IsWindowVisible(hwnd):
+                pid = wintypes.DWORD()
+                self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if self._process_path(pid.value) == self.game_exe:
+                    found.append((int(hwnd), pid.value))
+            return True
+        if not self.user32.EnumWindows(visit, 0):
+            raise BridgeError('无法枚举游戏窗口')
+        return found
+
+    def assert_ready(self):
+        self._check_stop()
+        found = self.windows()
+        if len(found) != 1:
+            raise FocusError('需要唯一的指定版本游戏窗口')
+        target = found[0]
+        if self._target is not None and target != self._target:
+            raise ProcessChanged('游戏进程或窗口已更换，等待重新建立只读通道')
+        if self._reader is None:
+            try:
+                runtime = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve()
+                self._reader = MemoryReader(target[1], self._check_stop, runtime.with_name('bridge-cache.json'))
+            except MemoryBridgeError as exc:
+                raise BridgeError(str(exc)) from None
+            self._target = target
+        if not self._reader.alive():
+            raise ProcessChanged('游戏进程已退出或重启，等待重新建立只读通道')
+        return target[0]
+
+    def wait_ready(self, seconds=30):
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                return self.assert_ready()
+            except FocusError:
+                if time.monotonic() >= deadline:
+                    raise FocusError('等待唯一游戏窗口超时，未发送输入') from None
+                self._check_stop()
+                time.sleep(0.05)
+
+    def delay(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.assert_ready()
+            time.sleep(min(0.025, max(0, deadline - time.monotonic())))
+
+    def _post(self, hwnd, message, value, flags=0):
+        if not self.user32.PostMessageW(hwnd, message, value, flags):
+            raise BridgeError('后台消息未能入队，已停止；不会改用全局键盘输入')
+
+    def _restore_activation(self, hwnd):
+        foreground = self.user32.GetForegroundWindow()
+        pid = wintypes.DWORD()
+        thread = self.user32.GetWindowThreadProcessId(foreground, ctypes.byref(pid)) if foreground else 0
+        self._post(hwnd, self.WM_ACTIVATEAPP, int(foreground == hwnd), thread)
+
+    def _burst(self, messages):
+        hwnd = self.assert_ready()
+        foreground = self.user32.GetForegroundWindow()
+        pid = wintypes.DWORD()
+        other_thread = self.user32.GetWindowThreadProcessId(foreground, ctypes.byref(pid)) if foreground else 0
+        activated = False
+        down = set()
+        try:
+            self._post(hwnd, self.WM_ACTIVATEAPP, 1, other_thread)
+            activated = True
+            for index, (message, value, flags) in enumerate(messages):
+                self._check_stop()
+                if index % 32 == 0:
+                    if not self._reader.alive():
+                        raise BridgeError('游戏进程已退出，消息已停止')
+                self._post(hwnd, message, value, flags)
+                if message == self.WM_KEYDOWN:
+                    down.add(value)
+                elif message == self.WM_KEYUP:
+                    down.discard(value)
+        finally:
+            try:
+                for key in down:
+                    self._post(hwnd, self.WM_KEYUP, key, self._key_flags(key, True))
+            finally:
+                if activated:
+                    self._restore_activation(hwnd)
+
+    def _key_flags(self, key, up=False):
+        scan = self.user32.MapVirtualKeyW(key, 0) & 0xff
+        return 1 | (scan << 16) | ((1 << 30) | (1 << 31) if up else 0)
+
+    def _tap(self, key):
+        self._burst([(self.WM_KEYDOWN, key, self._key_flags(key)),
+                     (self.WM_KEYUP, key, self._key_flags(key, True))])
+
+    def _find(self, challenge=None, **kwargs):
+        self.assert_ready()
+        try:
+            frame = self._reader.find(challenge, **kwargs)
+        except MemoryBridgeError as exc:
+            raise BridgeError(str(exc)) from exc
+        finally:
+            self.last_read_stats = dict(self._reader.last_stats)
+            if self._read_totals is not None:
+                for key in ('bytes', 'regions'):
+                    self._read_totals[key] += self.last_read_stats.get(key, 0)
+                self._read_totals['cached'] = self._read_totals['cached'] and self.last_read_stats.get('cached', False)
+                self._read_totals['anchor'] = self._read_totals.get('anchor', False) or self.last_read_stats.get('anchor', False)
+                status = self.last_read_stats.get('status', '')
+                self._read_totals['status'] = status
+                if status == 'frame_pending':
+                    self._read_totals['pending_frames'] = self._read_totals.get('pending_frames', 0) + 1
+                self._read_totals['cache_writes'] = self.last_read_stats.get('cache_writes', 0)
+        return frame
+
+    def _wait_frame(self, *, timeout=2.4, **match):
+        start = time.monotonic()
+        deadline = start + timeout
+        expanded = False
+        self.delay(min(0.05, timeout))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BridgeTimeout('等待本次精确随机回执超时，未采用旧副本')
+            expand = not expanded and time.monotonic() - start >= 0.5
+            expanded = expanded or expand
+            try:
+                return self._find(seconds=min(0.4 if expand else 0.12, remaining),
+                                  byte_limit=(128 if expand else 24) * 1024**2,
+                                  cache_only=not expand, **match)
+            except BridgeError as exc:
+                if not isinstance(exc.__cause__, MemoryBridgeError):
+                    raise
+                if (match.get('require_anchor') is True and self._has_live_anchor()
+                        and self.last_read_stats.get('status') == 'anchor_unavailable'
+                        and not isinstance(exc.__cause__, MemoryFramePending)):
+                    raise SnapshotUnavailable('当前锚点已不可用，等待驱动退避后被动恢复；未采用旧快照') from None
+                self.delay(min(0.1 if isinstance(exc.__cause__, MemoryFramePending) else 0.05,
+                               max(0, deadline - time.monotonic())))
+
+    def _update_keys(self, value):
+        keys = value['telemetry'].get('keys', {})
+        if keys.get('mode') not in ('primary', 'fallback', 'unverified'):
+            raise BridgeError('插件未给出后台按键映射，不能继续')
+        def key_code(name):
+            if not isinstance(name, str) or not name.startswith('F') or not name[1:].isdigit() or not 1 <= int(name[1:]) <= 24:
+                raise BridgeError('插件后台按键映射无效')
+            return 0x6f + int(name[1:])
+        codes = [key_code(keys.get(key)) for key in ('action', 'command', 'bootstrapZero', 'bootstrapOne', 'bootstrapCommit')]
+        if VK_F12 in codes or len(set(codes)) != len(codes):
+            raise BridgeError('后台按键不能重叠或占用 F12 停止键')
+        self.action_key, self.command_key, self.zero_key, self.one_key, self.commit_key = codes
+
+    def _has_live_anchor(self):
+        return self._last_frame is not None and isinstance(getattr(self._reader, 'anchor', None), dict)
+
+    def _input_available(self, *, require_ah=False):
+        if not self._has_live_anchor():
+            return
+        try:
+            frame = self._find(require_anchor=True, cache_only=True, seconds=0.12, byte_limit=2 * 1024**2)
+        except BridgeError as exc:
+            if isinstance(exc.__cause__, MemoryBridgeError):
+                raise SnapshotUnavailable('输入前的当前快照暂不可读，未发送输入') from None
+            raise
+        if frame['value']['session'] != self._last_frame['value']['session']:
+            raise BridgeError('插件会话已重载，未发送输入')
+        if frame['value']['seq'] < self._last_frame['value']['seq'] or frame['published'] < self._last_frame['published']:
+            raise BridgeError('输入前快照发生回退，未发送输入')
+        state = frame['value']['telemetry']
+        if require_ah and frame['value'].get('ah') is not True:
+            raise InputBusy('拍卖行已关闭，未发送输入')
+        if state.get('uiBusy') is True or state.get('manualBusy') is True:
+            raise InputBusy('正在手动操作拍卖行，助手暂不发送输入')
+        if state.get('receiverReady') is True or state.get('receiverNonce') or state.get('bootstrapActive') is True:
+            raise InputBusy('等待上次命令接收器安全释放，暂不发送输入')
+
+    def send_command(self, text):
+        self.last_command_submission = {"text": text, "submitted": False}
+        if not isinstance(text, str) or not text.isascii() or len(text) > 8192 or any(ord(c) < 32 or ord(c) > 126 for c in text):
+            raise BridgeError('后台命令必须是长度受限的 ASCII 文本')
+        operation = text.split('|')[2] if len(text.split('|')) >= 3 else ''
+        self._input_available(require_ah=operation not in ('CHALLENGE', 'PAUSE', 'STOP'))
+        for attempt in range(2):
+            nonce = uuid.uuid4().hex
+            sequence = [self.command_key]
+            sequence.extend(self.one_key if bit == '1' else self.zero_key for digit in nonce for bit in f'{int(digit, 16):04b}')
+            sequence.append(self.commit_key)
+            messages = []
+            for key in sequence:
+                messages.extend([(self.WM_KEYDOWN, key, self._key_flags(key)), (self.WM_KEYUP, key, self._key_flags(key, True))])
+            begun = time.monotonic()
+            self._burst(messages)
+            if attempt == 0 and not self._reader.addresses:
+                # An expired first discovery may warm the cache, never authorize text.
+                self.delay(0.05)
+                ready = self._find(bootstrap_nonce=nonce, rebind=True, require_anchor=True)
+            else:
+                try:
+                    ready = self._wait_frame(receiver_nonce=nonce, require_anchor=True)
+                except BridgeTimeout:
+                    if attempt != 0:
+                        raise
+                    # An established anchor cannot be repaired by searching for
+                    # this same session's rejected nonce in old heap strings.
+                    if self._has_live_anchor():
+                        self._input_available()
+                        raise SnapshotUnavailable('本次接收回执暂未更新，未发送命令文字') from None
+                    ready = self._find(bootstrap_nonce=nonce, rebind=True, require_anchor=True)
+            telemetry = ready['value']['telemetry']
+            if telemetry.get('uiBusy') is True or telemetry.get('manualBusy') is True:
+                raise InputBusy('手动操作已占用输入，未发送命令文字')
+            remaining = telemetry.get('receiverRemaining', 0)
+            if time.monotonic() - begun <= 2.4 and type(remaining) in (float, int) and remaining >= 0.3:
+                break
+            if attempt == 1:
+                raise BridgeError('本次随机接收回执到达过晚，未发送字符')
+            # A focused EditBox can consume the next bootstrap bindings. Observe
+            # this exact receiver's newer closed frame before sending another key.
+            released = self._wait_frame(bootstrap_nonce=nonce, closed=True, minimum=ready, timeout=9)
+            state = released['value']['telemetry']
+            if state.get('uiBusy') is True or state.get('manualBusy') is True:
+                raise InputBusy('手动操作已占用输入，未重新发送自举按键')
+            if (state.get('receiverReady') is not False or state.get('receiverNonce') != ''
+                    or state.get('transportGeneration') != 0 or state.get('bootstrapActive') is not False
+                    or state.get('uiBusy') is not False):
+                raise BridgeError('上次接收器尚未安全释放或游戏输入正忙，未重发自举按键')
+        if (telemetry.get('receiverNonce') != nonce or telemetry.get('bootstrapNonce') != nonce
+                or telemetry.get('receiverReady') is not True or telemetry.get('uiBusy') is not False
+                or time.monotonic() - begun > 2.4):
+            raise BridgeError('未获得本次随机接收器就绪回执，未发送字符')
+        if self._last_frame is not None and ready['value']['session'] != self._last_frame['value']['session']:
+            raise BridgeError('插件会话已重载，未发送任何字符；请重新打开助手')
+        if type(remaining) not in (float, int) or remaining < 0.3:
+            raise BridgeError('命令接收窗口剩余时间不足，未发送字符')
+        if not isinstance(nonce, str) or not nonce.isascii() or '|' in nonce or len(nonce) > 128:
+            raise BridgeError('命令接收器随机标记无效，未发送字符')
+        wrapped = f'WAA2CMD|{nonce}|{len(text)}|{zlib.adler32(text.encode("ascii")) & 0xffffffff:08x}|{text}'
+        messages = [(self.WM_CHAR, ord(char), 1) for char in wrapped]
+        messages.extend([(self.WM_KEYDOWN, VK_RETURN, self._key_flags(VK_RETURN)),
+                         (self.WM_KEYUP, VK_RETURN, self._key_flags(VK_RETURN, True))])
+        # Entering the character burst is the ambiguous-delivery boundary.
+        # Bootstrap keys and receiver discovery cannot execute a WAA command.
+        self.last_command_submission["submitted"] = True
+        self._burst(messages)
+        parts = text.split('|')
+        try:
+            if len(parts) >= 4 and parts[2] == 'CHALLENGE':
+                complete = self._wait_frame(challenge=parts[3], closed=True, require_anchor=True)
+            else:
+                complete = self._wait_frame(ack=parts[1], closed=True, require_anchor=True, timeout=4)
+        except SnapshotUnavailable as exc:
+            # Characters may already have executed. Do not expose the pre-input
+            # exception type used by ProtocolClient to classify commands as unsent.
+            raise BridgeError('命令文字已发送但确认锚点不可用，保留已发送状态并等待原请求回执') from exc
+        if complete['value']['telemetry'].get('receiverReady') is True or complete['value']['telemetry'].get('receiverNonce'):
+            raise BridgeError('命令接收器尚未确认关闭，已停止后续输入')
+        self._last_frame = complete
+
+    def read_snapshot(self):
+        start = time.monotonic()
+        self._read_totals = {'bytes': 0, 'regions': 0, 'cached': True, 'anchor': False}
+        challenge = uuid.uuid4().hex
+        try:
+            if self._has_live_anchor():
+                try:
+                    frame = self._wait_frame(minimum=self._last_frame, require_anchor=True, timeout=2.4)
+                except BridgeTimeout:
+                    raise SnapshotUnavailable('静默读取暂未得到新快照，未使用旧数据或发送输入') from None
+                self._last_frame = frame
+            else:
+                self.send_command('WAA1|' + uuid.uuid4().hex + '|CHALLENGE|' + challenge)
+        finally:
+            self.last_read_stats = {**self._read_totals, 'seconds': round(time.monotonic() - start, 3)}
+            self._read_totals = None
+        frame = self._last_frame
+        value = frame['value']
+        self._update_keys(value)
+        return frame['text']
+
+    def recover_snapshot(self):
+        """Discover a live publication after reload without any bootstrap/input.
+
+        Rebinding requires an anchor read followed by a strictly newer frame of
+        that same session. An old heap copy cannot authorize recovery.
+        """
+        start = time.monotonic()
+        self._read_totals = {'bytes': 0, 'regions': 0, 'cached': True, 'anchor': False}
+        try:
+            candidate = self._find(rebind=True, discover=True, require_anchor=True,
+                                   seconds=0.8, byte_limit=128 * 1024**2)
+            try:
+                frame = self._wait_frame(minimum=candidate, require_anchor=True, timeout=2.4)
+            except BridgeTimeout:
+                candidate = self._find(rebind=True, exclude_session=candidate['value']['session'],
+                                       discover=True, require_anchor=True, seconds=0.8, byte_limit=128 * 1024**2)
+                frame = self._wait_frame(minimum=candidate, require_anchor=True, timeout=2.4)
+            self._last_frame = frame
+            self._update_keys(frame['value'])
+            return frame['text']
+        except BridgeError as exc:
+            if isinstance(exc, BridgeTimeout) or isinstance(exc.__cause__, MemoryBridgeError):
+                raise SnapshotUnavailable('等待插件重新发布当前锚点，未发送输入或采用旧快照') from None
+            raise
+        finally:
+            self.last_read_stats = {**self._read_totals, 'seconds': round(time.monotonic() - start, 3)}
+            self._read_totals = None
+
+    def action(self):
+        self._input_available(require_ah=True)
+        self._tap(self.action_key)
+
+    def jump(self):
+        self._input_available(require_ah=True)
+        self._tap(VK_SPACE)

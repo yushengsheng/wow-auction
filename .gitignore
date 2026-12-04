@@ -1,0 +1,18 @@
+# Public repository is an explicit allowlist. Local user data stays private.
+/*
+!/.gitignore
+!/*.py
+!/requirements-build.txt
+!/README.md
+!/THIRD_PARTY_NOTICES.md
+!/使用说明.md
+!/RELEASE_NOTES.md
+!/启动助手.vbs
+!/addon/
+/addon/*
+!/addon/WoWAuctionAssist/
+/addon/WoWAuctionAssist/*
+!/addon/WoWAuctionAssist/WoWAuctionAssist.lua
+!/addon/WoWAuctionAssist/WoWAuctionAssist.toc
+!/licenses/
+!/.github/

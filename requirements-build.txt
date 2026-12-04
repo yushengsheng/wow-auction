@@ -1,0 +1,8 @@
+# Runtime uses Python's standard library only. Build on Windows x64.
+pyinstaller==6.17.0
+altgraph==0.17.5
+packaging==25.0
+pefile==2024.8.26
+pyinstaller-hooks-contrib==2025.11
+pywin32-ctypes==0.2.3
+setuptools==80.9.0

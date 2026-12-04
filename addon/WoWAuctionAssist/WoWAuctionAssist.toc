@@ -1,0 +1,7 @@
+## Interface: 16001
+## Title: 和平
+## Notes: 和平万岁
+## Author: Local
+## Version: 0.6.0
+## SavedVariables: WoWAuctionAssistDB
+WoWAuctionAssist.lua
