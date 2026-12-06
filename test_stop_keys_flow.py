@@ -56,8 +56,8 @@ class NativeStopKeyFlowTests(unittest.TestCase):
                 config = desktop.Config(rules=(desktop.Rule(3371, buyEnabled=False, sellEnabled=False),))
                 client.command("CONFIG", config)
                 before = client.command("START")
-                peer.send("STOP_prepare()")
-                baseline = peer.send(MANUAL_FOCUS)
+                # Freeze manual queries in the same Lua turn as resetting their counter.
+                baseline = peer.send("STOP_prepare(); " + MANUAL_FOCUS)
                 bridge.stop.set()
                 proof = client.hold_automation("focus-pause-" + mode, before["runId"])
                 self.assertTrue(proof["automationStopped"] and proof["runPaused"] and proof["pauseRunMatched"])

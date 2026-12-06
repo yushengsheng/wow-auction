@@ -25,7 +25,7 @@ from winbridge import BridgeError, ControllerLock, F12Listener, FocusError, Inpu
 
 RESOURCE_ROOT = Path(__file__).resolve().parent
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else RESOURCE_ROOT
-APP_VERSION = "0.6.13"
+APP_VERSION = "0.6.14"
 PROTOCOL = "WAA1"
 MAX_COPPER = 100_000_000
 POLL_SECONDS = 2.0

@@ -1,6 +1,6 @@
 local ADDON = ...
 local VERSION = "0.1.0"
-local UI_VERSION = "0.6.13"
+local UI_VERSION = "0.6.14"
 local AH = C_AuctionHouse
 local ARRAY = {}
 local SELL_DURATION_CODES = { [2] = 1, [8] = 2, [24] = 3 }

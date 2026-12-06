@@ -2,6 +2,6 @@
 ## Title: 和平
 ## Notes: 和平万岁
 ## Author: Local
-## Version: 0.6.13
+## Version: 0.6.14
 ## SavedVariables: WoWAuctionAssistDB
 WoWAuctionAssist.lua
