@@ -80,6 +80,20 @@ def _point(item: dict, at: float) -> dict:
     return point
 
 
+def query_identity(snapshot: dict, item: dict):
+    """A completed query key, scoped by the caller to session and item ID."""
+    seq = _integer(item.get("scanSeq"))
+    item_at = _number(item.get("at"))
+    if seq > 0:
+        return ("seq", seq) if item_at > 0 else None
+    if item_at > 0:
+        return ("at", item_at)
+    scan = _number(snapshot.get("scan"))
+    if scan > 0 and "scanSeq" not in item and "at" not in item:
+        return ("scan", scan)
+    return None
+
+
 class HistoryStore:
     """One process's thread-safe writer. Rolls forward without replacing segments."""
 
@@ -162,20 +176,12 @@ class HistoryStore:
                 if not item_id:
                     continue
                 present.add(item_id)
+                key = query_identity(snapshot, item)
+                if key is None:
+                    continue
                 seq = _integer(item.get("scanSeq"))
                 item_at = _number(item.get("at"))
                 scan = _number(snapshot.get("scan"))
-                # Invalidation clears at but may retain the previous scanSeq.
-                if seq > 0:
-                    if item_at <= 0:
-                        continue
-                    key = ("seq", seq)
-                elif item_at > 0:
-                    key = ("at", item_at)
-                elif scan > 0 and "scanSeq" not in item and "at" not in item:
-                    key = ("scan", scan)
-                else:
-                    continue
                 if self._queries.get(item_id) == key:
                     continue
                 received = self.clock()
@@ -247,29 +253,79 @@ def _paths(directory, stream, start, end, max_files, result):
     return [row[2] for row in paths]
 
 
-def _read(directory, stream, start, end, max_files, max_scan_bytes, result):
-    for path in _paths(directory, stream, start, end, max_files, result):
+def _forward_lines(handle, max_scan_bytes, result):
+    while True:
+        remaining = max_scan_bytes - result["scanned_bytes"]
+        if remaining <= 0:
+            if handle.read(1):
+                result["truncated"] = True
+                _issue(result, "byte_limit")
+            return
+        line = handle.readline(min(MAX_LINE_BYTES, remaining) + 1)
+        if not line:
+            return
+        result["scanned_bytes"] += len(line)
+        if len(line) > remaining:
+            result["truncated"] = True
+            _issue(result, "byte_limit")
+            return
+        yield line
+
+
+def _reverse_lines(handle, max_scan_bytes, result):
+    """Read complete append records backwards with at most one bounded carry."""
+    position = handle.seek(0, os.SEEK_END)
+    carry, tail = b"", True
+    while position:
+        remaining = max_scan_bytes - result["scanned_bytes"]
+        if remaining <= 0:
+            result["truncated"] = True
+            _issue(result, "byte_limit")
+            return
+        size = min(position, remaining, 64 * 1024)
+        position -= size
+        handle.seek(position)
+        block = handle.read(size)
+        if len(block) != size:
+            _issue(result, "read_error")
+            return
+        result["scanned_bytes"] += len(block)
+        parts = (block + carry).split(b"\n")
+        carry = parts[0]
+        for part in reversed(parts[1:]):
+            if tail:
+                tail = False
+                if part:
+                    _issue(result, "partial_line")
+                    if len(part) > MAX_LINE_BYTES:
+                        result["truncated"] = True
+                        _issue(result, "line_limit")
+                        return
+                continue
+            yield part + b"\n"
+        if len(carry) >= MAX_LINE_BYTES:
+            result["truncated"] = True
+            _issue(result, "line_limit")
+            if tail:
+                _issue(result, "partial_line")
+            return
+    if tail:
+        if carry:
+            _issue(result, "partial_line")
+    else:
+        yield carry + b"\n"
+
+
+def _read(directory, stream, start, end, max_files, max_scan_bytes, result, *, newest=False):
+    paths = _paths(directory, stream, start, end, max_files, result)
+    for path in reversed(paths) if newest else paths:
         try:
             with path.open("rb") as handle:
-                while True:
-                    remaining = max_scan_bytes - result["scanned_bytes"]
-                    if remaining <= 0:
-                        if not handle.read(1):
-                            break
-                        result["truncated"] = True
-                        _issue(result, "byte_limit")
-                        return
-                    line = handle.readline(min(MAX_LINE_BYTES, remaining) + 1)
-                    if not line:
-                        break
+                lines = _reverse_lines if newest else _forward_lines
+                for line in lines(handle, max_scan_bytes, result):
                     if result["scanned"] >= MAX_SCAN_RECORDS:
                         result["truncated"] = True
                         _issue(result, "record_limit")
-                        return
-                    result["scanned_bytes"] += len(line)
-                    if len(line) > remaining:
-                        result["truncated"] = True
-                        _issue(result, "byte_limit")
                         return
                     if len(line) > MAX_LINE_BYTES:
                         result["truncated"] = True
@@ -290,6 +346,8 @@ def _read(directory, stream, start, end, max_files, max_scan_bytes, result):
                     at = _number(row.get("at"), None)
                     if at is not None and start <= at <= end:
                         yield row
+                if "byte_limit" in result["issues"]:
+                    return
         except OSError:
             _issue(result, "read_error")
 
@@ -300,20 +358,25 @@ def _result():
 
 def load_history(directory: Path | str, item_id: int, start: float, end: float, *,
                  max_points: int = 5000, max_scan_bytes: int = 32 * 1024 * 1024,
-                 max_files: int = 128) -> dict:
+                 max_files: int = 128, newest: bool = False) -> dict:
     """Return time-sorted points; price=None means an explicit chart gap.
 
     At most 24 hours are read. When capped, truncated and issues identify the
     incomplete result; the GUI must not imply that an incomplete plot is full.
+    newest=True prioritizes the latest append records within the same limits.
+    The first encountered copy of a query wins (latest copy in newest mode).
+    Append order is not assumed to be timestamp order; returned points are sorted.
     """
     start, end = _window(start, end)
     _positive_limit(item_id, "物品ID", 10_000_000)
     _positive_limit(max_points, "数据点上限", 100_000)
     _positive_limit(max_files, "文件上限", 4096)
     _positive_limit(max_scan_bytes, "扫描字节上限", 128 * 1024 * 1024)
+    if type(newest) is not bool:
+        raise ValueError("历史查询顺序无效")
     result = _result()
     points, seen_queries = [], set()
-    for row in _read(directory, "market", start, end, max_files, max_scan_bytes, result):
+    for row in _read(directory, "market", start, end, max_files, max_scan_bytes, result, newest=newest):
         if row.get("itemId", row.get("id")) != item_id:
             continue
         session, sequence = row.get("session"), _integer(row.get("scanSeq"))
@@ -332,6 +395,8 @@ def load_history(directory: Path | str, item_id: int, start: float, end: float, 
         if row.get("schema") != SCHEMA:
             point.update(price=None, valid=False, priceStatus="unknown")
         points.append(point)
+    if newest:
+        points.reverse()
     points.sort(key=lambda point: point["at"])
     result["points"] = points
     return result

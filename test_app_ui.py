@@ -3,10 +3,12 @@ from dataclasses import asdict
 from datetime import datetime
 from types import SimpleNamespace
 from pathlib import Path
+import gc
 import os
 import queue
 import threading
 import unittest
+import weakref
 from unittest.mock import Mock, patch
 
 import app_ui
@@ -62,14 +64,14 @@ class DisplayTests(unittest.TestCase):
                 "owned": 0, "bag": 5, "bought": 0, "sold": 0,
                 "priceSellers": 0, "priceSellersLowerBound": 2, "sellerCountKnown": False}
         app._snapshot({"items": [item]})
-        self.assertEqual(app.market.insert.call_args.kwargs["values"][3], "≥2人")
+        self.assertEqual(app.market.insert.call_args.kwargs["values"][4], "≥2人")
         self.assertFalse(app._latest_snapshot["items"][0]["sellerCountKnown"])
         self.assertEqual(app._latest_snapshot["items"][0]["priceSellers"], 0)
 
     def test_strategy_text_uses_per_round_rule_and_unknown_evidence(self):
         self.assertEqual(app_ui.strategy_rule_text(desktop.Rule(3371)), "☐ 周期跟挂 · 售完补货")
         self.assertEqual(app_ui.strategy_rule_text(desktop.Rule(3372, strategyEnabled=True, strategyThreshold=50)),
-                         "☑ 周期跟挂 · 售完补货")
+                         "✔ 周期跟挂 · 售完补货")
         self.assertEqual(app_ui.ahead_quantity_text({"owned": 18, "aheadQuantity": 0, "aheadQuantityKnown": True}), "0 个")
         self.assertEqual(app_ui.ahead_quantity_text({"owned": 18, "aheadQuantity": 50}), "待核实")
         self.assertEqual(app_ui.ahead_quantity_text({"owned": 0, "aheadQuantityKnown": True}), "无本人挂单")
@@ -131,19 +133,17 @@ class DisplayTests(unittest.TestCase):
         self.assertIn("在售数量已达上限", app_ui.rule_condition_text(rule, {**item, "owned": 20}, 100))
         self.assertIn("背包没有此物品", app_ui.rule_condition_text(rule, {**item, "bag": 0}, 100))
 
-    def test_small_window_layout_keeps_one_rule_and_respects_tab_space(self):
+    def test_workspace_layout_follows_selected_tab_and_refreshes_scroll_region(self):
         app = object.__new__(app_ui.App)
         app._closed = False
-        app.table, app.tabs, app.panes = Mock(), Mock(), Mock()
-        app.table.winfo_height.return_value = 35
-        app.tabs.winfo_height.return_value = 177
-        app.panes.sashpos.return_value = 120
-        app._ensure_rule_space()
-        app.panes.sashpos.assert_called_with(0, 149)
-        app.panes.reset_mock()
-        app.table.winfo_height.return_value = 1
-        app._ensure_rule_space()
-        app.panes.sashpos.assert_not_called()
+        app.tabs, app.workspace = Mock(), Mock()
+        panel = Mock()
+        panel.winfo_reqheight.return_value = 240
+        app.tabs.nametowidget.return_value = panel
+        app.workspace.canvas.bbox.return_value = (0, 0, 720, 840)
+        app._sync_workspace_layout()
+        app.tabs.configure.assert_called_once_with(height=240)
+        app.workspace.canvas.configure.assert_called_once_with(scrollregion=(0, 0, 720, 840))
 
     def test_positions_do_not_invent_trade_queue_order(self):
         self.assertEqual(app_ui.position_text({}), "待核实")
@@ -388,19 +388,19 @@ class CandleTests(unittest.TestCase):
 class RuleSafetyTests(unittest.TestCase):
     def make_app(self, rules):
         app = object.__new__(app_ui.App)
-        app.core = SimpleNamespace(Config=desktop.Config, Rule=desktop.Rule, ValidationError=desktop.ValidationError,
+        app.core = SimpleNamespace(Config=desktop.Config, Rule=desktop.Rule, ValidationError=desktop.ValidationError, BridgeError=desktop.BridgeError,
                                    save_config=Mock())
         app.config = desktop.Config(rules=tuple(rules))
         app.config_path = "not-written.json"
         app.rules = list(rules)
-        app.driver = SimpleNamespace(pause=Mock(), submit=Mock(return_value="request1"), active=False,
+        app.driver = SimpleNamespace(pause=Mock(), hold=Mock(), retry_pause=Mock(), paused=False, pause_confirmed=False, generation=4,
+                                     submit=Mock(return_value="request1"), active=False,
                                      update_config=Mock(return_value="update1"), config=app.config,
                                      ledger=SimpleNamespace(state={"pending": None}))
         app.interval, app.budget, app.jump_enabled, app.jump = Var("180"), Var(12345), Var(False), Var("180")
         app.interval_max, app.jump_max = Var("180"), Var("180")
         app.status, app.table = Mock(), Mock()
-        app.recheck_button, app._append_status = Mock(), Mock()
-        app._recheck_request = None
+        app._append_status = Mock()
         app._config_request = None
         app.refresh_rules = Mock()
         app.root = None
@@ -468,14 +468,14 @@ class RuleSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(desktop.ValidationError, "本轮买入预算"):
             app.read_config()
 
-    def test_random_ranges_save_independently_without_resetting_run(self):
+    def test_query_and_jump_share_random_range_without_resetting_run(self):
         app = self.make_app([desktop.Rule(3371)])
         app.interval, app.interval_max = Var("150"), Var("210")
         app.jump_enabled, app.jump, app.jump_max = Var(True), Var("155"), Var("205")
         app._latest_snapshot = {"runId": "keep", "runSpent": 20, "runBuyCount": 1}
         config = app.read_config()
         self.assertEqual((config.interval, config.interval_max), (150, 210))
-        self.assertEqual((config.jump_interval, config.jump_interval_max), (155, 205))
+        self.assertEqual((config.jump_interval, config.jump_interval_max), (150, 210))
         self.assertEqual(app._latest_snapshot, {"runId": "keep", "runSpent": 20, "runBuyCount": 1})
         app.driver.submit.assert_not_called()
 
@@ -637,9 +637,9 @@ class RuleSafetyTests(unittest.TestCase):
         app.core, app.budget_hint = desktop, Mock()
         app.config = desktop.Config(budget=40, rules=tuple(app.rules))
         app.driver.ledger.state.update(spent=137, bought={"3371": 9})
-        self.assertEqual(app._purchase_progress(3371), (0, 0))
+        self.assertEqual(app._purchase_progress(3371), (None, 0))
         app._latest_snapshot = {"spent": 137, "items": [{"id": 3371, "bought": 9}]}
-        self.assertEqual(app._purchase_progress(3371), (0, 0))
+        self.assertEqual(app._purchase_progress(3371), (None, 0))
         app._refresh_budget_hint()
         self.assertIn("本轮已花 0金0银0铜", app.budget_hint.set.call_args.args[0])
         self.assertIn("可用 0金0银40铜", app.budget_hint.set.call_args.args[0])
@@ -714,68 +714,9 @@ class RuleSafetyTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 app_ui.fee_basis_points(value)
 
-    def test_recheck_pauses_first_uses_saved_config_and_never_saves_form(self):
-        app = self.make_app([desktop.Rule(3371)])
-        calls = []
-        app.driver.pause.side_effect = lambda: calls.append("pause")
-        app.driver.submit.side_effect = lambda *args, **kwargs: calls.append("submit") or "recheck1"
-        app.interval = Var("unsaved invalid form input")
-        with patch.object(app_ui.messagebox, "askyesno") as confirmation:
-            app.recheck_pending()
-        self.assertEqual(calls, ["pause", "submit"])
-        app.driver.submit.assert_called_once_with("RECHECK", app.config, resume=True)
-        app.core.save_config.assert_not_called()
-        confirmation.assert_not_called()
-        self.assertEqual(app._recheck_request, "recheck1")
-
-    def test_recheck_duplicate_and_start_are_blocked_until_result(self):
-        app = self.make_app([desktop.Rule(3371)])
-        app.recheck_pending()
-        app.recheck_pending()
-        app.issue("START")
-        app.driver.submit.assert_called_once_with("RECHECK", app.config, resume=True)
-        app.driver.pause.assert_called_once()
-
-    def test_recheck_success_reports_settlement_without_resuming(self):
-        app = self.make_app([desktop.Rule(3371)])
-        app._recheck_request = "recheck1"
-        app._request_result({"operation": "RECHECK", "request": "recheck1", "ok": True})
-        self.assertIsNone(app._recheck_request)
-        self.assertIn("复核成功", app.status.set.call_args.args[0])
-        app.driver.submit.assert_not_called()
-        app.core.save_config.assert_not_called()
-
-    def test_recheck_inconclusive_never_clears_pending_in_ui(self):
-        app = self.make_app([desktop.Rule(3371)])
-        pending = {"kind": "sell", "actionId": "preserve"}
-        app.driver.ledger.state["pending"] = pending
-        app._recheck_request = "recheck1"
-        app._request_result({"operation": "RECHECK", "request": "recheck1", "ok": True})
-        self.assertIs(app.driver.ledger.state["pending"], pending)
-        self.assertIn("证据仍不足", app.status.set.call_args.args[0])
-        app.driver.submit.assert_not_called()
-
-    def test_recheck_failure_is_displayed_and_pending_is_preserved(self):
-        app = self.make_app([desktop.Rule(3371)])
-        pending = {"kind": "sell", "actionId": "preserve"}
-        app.driver.ledger.state["pending"] = pending
-        app._recheck_request = "recheck1"
-        with patch.object(app_ui.messagebox, "showerror") as error:
-            app._request_result({"operation": "RECHECK", "request": "recheck1", "ok": False, "error": "插件尚未暂停"})
-        error.assert_called_once()
-        self.assertIn("插件尚未暂停", app.status.set.call_args.args[0])
-        self.assertIsNone(app._recheck_request)
-        self.assertIs(app.driver.ledger.state["pending"], pending)
-
-    def test_recheck_queue_error_keeps_controls_usable(self):
-        app = self.make_app([desktop.Rule(3371)])
-        app.driver.submit.side_effect = desktop.ValidationError("队列已满")
-        with patch.object(app_ui.messagebox, "showerror") as error:
-            app.recheck_pending()
-        error.assert_called_once()
-        app.driver.pause.assert_called_once()
-        self.assertIsNone(app._recheck_request)
-        app.core.save_config.assert_not_called()
+    def test_removed_manual_recovery_entries_are_absent(self):
+        self.assertFalse(hasattr(app_ui.App, "recheck_pending"))
+        self.assertFalse(hasattr(app_ui.App, "recover_pending"))
 
 
 class AccountingViewTests(unittest.TestCase):
@@ -811,7 +752,7 @@ class AccountingViewTests(unittest.TestCase):
             app._snapshot(snapshot)
         error.assert_not_called()
         self.assertEqual(app._read.call_count, 2)
-        app._read.assert_called_with("accounting", ("2026-12-02", 3371))
+        app._read.assert_called_with("accounting", ("2026-12-02", 3371), automatic=True)
         self.assertEqual(app.accounting_day.get(), "2026-")
 
     def test_manual_query_invalid_date_reports_once_without_changing_filter(self):
@@ -832,7 +773,7 @@ class AccountingViewTests(unittest.TestCase):
         self.assertEqual(app._accounting_filter, ("2026-12-03", 3371))
         app.accounting_day = Var("unfinished")
         app.load_accounting(automatic=True)
-        app._read.assert_called_with("accounting", ("2026-12-03", 3371))
+        app._read.assert_called_with("accounting", ("2026-12-03", 3371), automatic=True)
 
     def test_resolved_game_name_preserves_accounting_item_by_id(self):
         app = self.make_app()
@@ -861,7 +802,7 @@ class AccountingViewTests(unittest.TestCase):
         error.assert_not_called()
         app.accounting_select.current.assert_called_with(0)
         self.assertEqual(app._accounting_filter, ("2026-12-03", None))
-        app._read.assert_called_once_with("accounting", ("2026-12-03", None))
+        app._read.assert_called_once_with("accounting", ("2026-12-03", None), automatic=True)
         self.assertEqual(app.accounting_day.get(), "2026-")
 
     def test_removing_displayed_history_item_cannot_leave_chart_under_new_item_name(self):
@@ -938,6 +879,193 @@ class AccountingViewTests(unittest.TestCase):
         self.assertIn("上次成功查询结果", app.accounting_summary.set.call_args.args[0])
 
 
+class InstallerPairingTests(unittest.TestCase):
+    def setUp(self):
+        self.app = app = object.__new__(app_ui.App)
+        app.root, app.status = Mock(), Mock()
+        app.driver = SimpleNamespace(active=False)
+        app._operation_request = app._installer_dialog = None
+
+    def test_wrong_and_empty_codes_do_not_create_installer(self):
+        for value in ("wrong", ""):
+            with self.subTest(empty=not value), \
+                    patch.object(app_ui.simpledialog, "askstring", return_value=value), \
+                    patch.object(app_ui.messagebox, "showerror") as error, \
+                    patch("installer_ui.InstallerDialog") as installer:
+                self.app.install_addon()
+                installer.assert_not_called()
+                self.assertIsNone(self.app._installer_dialog)
+                error.assert_called_once_with("配对失败", "配对码不正确，未开始安装", parent=self.app.root)
+
+    def test_cancel_does_not_create_installer_or_report_error(self):
+        with patch.object(app_ui.simpledialog, "askstring", return_value=None), \
+                patch.object(app_ui.messagebox, "showerror") as error, \
+                patch("installer_ui.InstallerDialog") as installer:
+            self.app.install_addon()
+        installer.assert_not_called()
+        error.assert_not_called()
+        self.assertIsNone(self.app._installer_dialog)
+
+    def test_correct_code_opens_installer_with_masked_prompt(self):
+        with patch.object(app_ui.simpledialog, "askstring", return_value="in") as prompt, \
+                patch.object(app_ui.messagebox, "showerror") as error, \
+                patch("installer_ui.InstallerDialog") as installer:
+            self.app.install_addon()
+        prompt.assert_called_once_with("安装插件", "输入配对码", parent=self.app.root, show="*")
+        installer.assert_called_once_with(self.app)
+        self.assertIs(self.app._installer_dialog, installer.return_value)
+        error.assert_not_called()
+
+    def test_reopening_requires_pairing_again(self):
+        with patch.object(app_ui.simpledialog, "askstring", side_effect=("in", None)) as prompt, \
+                patch("installer_ui.InstallerDialog") as installer:
+            self.app.install_addon()
+            self.app._installer_dialog = None
+            self.app.install_addon()
+        self.assertEqual(prompt.call_count, 2)
+        installer.assert_called_once_with(self.app)
+        self.assertIsNone(self.app._installer_dialog)
+
+    def test_active_operations_and_existing_dialog_keep_their_guards(self):
+        with patch.object(app_ui.simpledialog, "askstring") as prompt, \
+                patch("installer_ui.InstallerDialog") as installer:
+            for attribute, value in (("active", True), ("paused", True),
+                                     ("_operation_request", ("pending", "SCAN"))):
+                target = self.app.driver if attribute in {"active", "paused"} else self.app
+                setattr(target, attribute, value)
+                self.app.install_addon()
+                setattr(target, attribute, False if attribute in {"active", "paused"} else None)
+            existing = self.app._installer_dialog = Mock()
+            self.app.install_addon()
+        prompt.assert_not_called()
+        installer.assert_not_called()
+        existing.window.lift.assert_called_once_with()
+
+
+class ReadLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.app = app = object.__new__(app_ui.App)
+        app.auction_market_page = None
+        app._closed, app._read_busy, app._read_active, app._read_thread = False, False, None, None
+        app._read_pending = {}
+        app._deferred_reads = {}
+        app._read_generation = dict.fromkeys(("history", "logs", "accounting"), 0)
+        app.read_results = queue.Queue()
+        app.core = SimpleNamespace(ROOT=Path("unused-synthetic-root"))
+        app._history_result, app._logs_result, app._accounting_result = Mock(), Mock(), Mock()
+        self.workers = []
+
+        def deferred_thread(*, target, **kwargs):
+            self.workers.append(target)
+            thread = Mock()
+            thread.is_alive.return_value = False
+            return thread
+
+        self.thread_patch = patch("app_ui.threading.Thread", side_effect=deferred_thread)
+        self.thread_patch.start()
+        self.addCleanup(self.thread_patch.stop)
+        self.reader_patch = patch("accounting.load_accounting", return_value={"entries": []})
+        self.reader = self.reader_patch.start()
+        self.addCleanup(self.reader_patch.stop)
+
+    def complete(self, index):
+        self.workers[index]()
+        self.app._poll_reads()
+
+    def test_automatic_refresh_publishes_slow_result_and_keeps_one_successor(self):
+        app = self.app
+        app._read("accounting", (None, None))
+        for _ in range(40):
+            app._read("accounting", (None, None), automatic=True)
+        self.assertEqual(app._read_generation["accounting"], 1)
+        self.assertEqual(len(self.workers), 1)
+        self.assertEqual(len(app._read_pending), 1)
+        self.complete(0)
+        app._accounting_result.assert_called_once_with({"entries": []})
+        self.assertEqual(len(self.workers), 2)
+        self.complete(1)
+        self.assertEqual(app._accounting_result.call_count, 2)
+        self.assertFalse(app._read_busy)
+        self.assertIsNone(app._read_active)
+
+    def test_explicit_filter_change_rejects_old_result_and_auto_keeps_new_request(self):
+        app = self.app
+        app._read("accounting", (None, None))
+        app._read("accounting", ("2026-12-02", 3371))
+        for _ in range(10):
+            app._read("accounting", ("2026-12-02", 3371), automatic=True)
+        self.assertEqual(app._read_generation["accounting"], 2)
+        self.complete(0)
+        app._accounting_result.assert_not_called()
+        self.complete(1)
+        app._accounting_result.assert_called_once()
+        self.assertEqual(self.reader.call_args.kwargs["day"], "2026-12-02")
+        self.assertEqual(self.reader.call_args.kwargs["item_id"], 3371)
+
+    def test_history_rolling_window_coalesces_but_explicit_item_change_invalidates(self):
+        app = self.app
+        with patch("market_history.load_history", return_value={"points": []}) as reader:
+            app._read("history", (3371, 0, 3600))
+            app._read("history", (3371, 1, 3601), automatic=True)
+            self.complete(0)
+            app._history_result.assert_called_once_with((3371, 0, 3600), {"points": []})
+            self.assertTrue(reader.call_args.kwargs["newest"])
+            app._read("history", (3372, 1, 3601))
+            self.complete(1)
+            self.assertEqual(app._history_result.call_count, 1)
+            self.complete(2)
+            self.assertEqual(app._history_result.call_args.args[0][0], 3372)
+
+    def test_failed_read_is_visible_then_pending_refresh_recovers(self):
+        app = self.app
+        self.reader.side_effect = [OSError("synthetic"), {"entries": [1]}]
+        app._read("accounting", (None, None))
+        app._read("accounting", (None, None), automatic=True)
+        self.complete(0)
+        self.assertIn("error", app._accounting_result.call_args.args[0])
+        self.complete(1)
+        app._accounting_result.assert_called_with({"entries": [1]})
+
+    def test_automatic_backlog_does_not_overtake_other_view(self):
+        app = self.app
+        app._read("accounting", (None, None))
+        app._read("history", (3371, 0, 3600))
+        app._read("accounting", (None, None), automatic=True)
+        self.complete(0)
+        self.assertEqual(app._read_active[0], "history")
+
+    def test_close_drops_pending_reads_and_waits_for_owned_reader(self):
+        app = self.app
+        app.root, app.driver, app.status, app.chart_interaction = Mock(), Mock(), Mock(), Mock()
+        app.driver.thread.is_alive.return_value = False
+        app._read("accounting", (None, None))
+        app._read("accounting", (None, None), automatic=True)
+        app._read_thread.is_alive.return_value = True
+        app.close()
+        self.assertFalse(app._read_pending)
+        app._read("accounting", (None, None))
+        self.assertEqual(len(self.workers), 1)
+        self.complete(0)
+        app._accounting_result.assert_not_called()
+        app._finish_close()
+        app.root.destroy.assert_not_called()
+        app._read_thread.is_alive.return_value = False
+        app._finish_close()
+        app.root.destroy.assert_called_once()
+
+    def test_reader_does_not_keep_ui_alive_on_worker_thread(self):
+        app = self.app
+        reference = weakref.ref(app)
+        results = app.read_results
+        app._read("accounting", (None, None))
+        self.app = None
+        del app
+        gc.collect()
+        self.assertIsNone(reference())
+        self.workers[0]()
+        self.assertEqual(results.get_nowait()[3], {"entries": []})
+
+
 class ReadRecoveryTests(unittest.TestCase):
     def test_history_error_preserves_previous_points_and_persistent_notice(self):
         app = object.__new__(app_ui.App)
@@ -987,7 +1115,7 @@ class HiddenTkLayoutTests(unittest.TestCase):
             ledger=SimpleNamespace(state={"pending": None, "spent": 123, "bought": {"3371": 9, "3372": 4}}),
             pause=Mock(), submit=Mock(return_value="operation1"), update_config=Mock(return_value="config1"))
         self.core = SimpleNamespace(**{name: getattr(desktop, name) for name in
-            ("Rule", "Config", "ValidationError", "integer", "money_to_copper", "copper_text")})
+            ("Rule", "Config", "ValidationError", "BridgeError", "integer", "money_to_copper", "copper_text", "AUCTION_DURATIONS", "MAX_BUY_STAGES")})
         self.core.ROOT = Path(os.environ["WAA_UI_TEST_ROOT"])
         self.core.RESOURCE_ROOT = desktop.RESOURCE_ROOT
         self.core.save_config = Mock()
@@ -1009,6 +1137,10 @@ class HiddenTkLayoutTests(unittest.TestCase):
         for after in self.root.tk.splitlist(self.root.tk.call("after", "info")):
             self.root.after_cancel(after)
         self.root.destroy()
+        # Chart callbacks form App cycles. Release destroyed Tk variables on
+        # the main thread before later flow tests start allocating in workers.
+        self.app = self.root = None
+        gc.collect()
         self.assertEqual(self.callback_errors, [], "Tk callback errors must fail the layout check")
 
     def widgets(self, widget):
@@ -1016,8 +1148,9 @@ class HiddenTkLayoutTests(unittest.TestCase):
         for child in widget.winfo_children():
             yield from self.widgets(child)
 
-    def dialog(self):
-        self.app.table.selection_set("1")
+    def dialog(self, index=1, *, adding=False):
+        if not adding:
+            self.app.table.selection_set(str(index))
         original = app_ui.tk.Toplevel
         def hidden(*args, **kwargs):
             result = original(*args, **kwargs)
@@ -1025,7 +1158,7 @@ class HiddenTkLayoutTests(unittest.TestCase):
             result.attributes("-alpha", 0)
             return result
         with patch.object(app_ui.tk, "Toplevel", side_effect=hidden):
-            self.app.edit_rule()
+            self.app.edit_rule(adding)
         result = next(widget for widget in self.root.winfo_children() if isinstance(widget, original))
         result.deiconify()
         self.root.update()
@@ -1054,7 +1187,7 @@ class HiddenTkLayoutTests(unittest.TestCase):
                 book.select(sell)
                 self.root.update()
                 labels = [w.cget("text") for w in self.widgets(sell) if isinstance(w, app_ui.ttk.Label)]
-                for label in ("指定底价 / 个", "每批上架数量", "无挂单时售价 / 个", "我的在售数量上限",
+                for label in ("指定底价 / 个", "每批上架数量", "上架时长", "无挂单时售价 / 个", "我的在售数量上限",
                               "每个价位：卖家人数 ≥", "每个价位：物品数量 ≥"):
                     self.assertIn(label, labels)
                 self.assertFalse(any("阈值" in label for label in labels))
@@ -1068,18 +1201,18 @@ class HiddenTkLayoutTests(unittest.TestCase):
                 self.assertLessEqual(save.winfo_rooty() + save.winfo_height(), dialog.winfo_rooty() + dialog.winfo_height())
                 dialog.destroy()
 
-    def test_default_random_ranges_are_visible_and_independently_editable(self):
+    def test_default_random_range_has_only_two_shared_fields(self):
         self.assertEqual((self.app.interval.get(), self.app.interval_max.get()), ("150", "210"))
         self.assertEqual((self.app.jump.get(), self.app.jump_max.get()), ("150", "210"))
         self.app.jump.set("160")
         self.app.jump_max.set("200")
-        self.assertEqual((self.app.interval.get(), self.app.interval_max.get()), ("150", "210"))
+        self.assertEqual((self.app.interval.get(), self.app.interval_max.get()), ("160", "200"))
         self.root.geometry("760x520")
         self.root.update()
         variables = {str(var) for var in (self.app.interval, self.app.interval_max, self.app.jump, self.app.jump_max)}
         fields = [w for w in self.widgets(self.root) if isinstance(w, app_ui.ttk.Entry)
                   and str(w.cget("textvariable")) in variables]
-        self.assertEqual(len(fields), 4)
+        self.assertEqual(len(fields), 2)
         for field in fields:
             self.assertLessEqual(field.winfo_rootx() + field.winfo_width(), self.root.winfo_rootx() + 760)
             self.assertTrue(field.winfo_ismapped())
@@ -1114,6 +1247,65 @@ class HiddenTkLayoutTests(unittest.TestCase):
         self.driver.pause.assert_not_called()
         self.driver.update_config.assert_called_once()
 
+    def duration_choice(self, dialog):
+        label = next(w for w in self.widgets(dialog)
+                     if isinstance(w, app_ui.ttk.Label) and w.cget("text") == "上架时长")
+        return next(w for w in label.master.grid_slaves(row=int(label.grid_info()["row"]), column=1)
+                    if isinstance(w, app_ui.ttk.Combobox))
+
+    def dialog_button(self, dialog, text):
+        return next(w for w in self.widgets(dialog)
+                    if isinstance(w, app_ui.ttk.Button) and w.cget("text") == text)
+
+    def test_duration_options_save_and_reopen_each_value_for_selected_item(self):
+        for hours in (2, 8, 24):
+            with self.subTest(hours=hours):
+                dialog = self.dialog()
+                choice = self.duration_choice(dialog)
+                self.assertEqual(tuple(choice.cget("values")), ("2 小时", "8 小时", "24 小时"))
+                self.assertEqual(str(choice.cget("state")), "readonly")
+                choice.set(f"{hours} 小时")
+                with patch.object(app_ui.messagebox, "showerror") as error:
+                    self.dialog_button(dialog, "保存规则").invoke()
+                error.assert_not_called()
+                self.assertEqual(self.app.rules[1].sellDuration, hours)
+                self.assertEqual(self.app.rules[0].sellDuration, 24)
+                saved = self.core.save_config.call_args.args[1]
+                self.assertEqual(saved.rules[1].sellDuration, hours)
+                self.assertEqual(self.app.table.set("1", "sellDuration"), f"{hours} 小时")
+                reopened = self.dialog()
+                self.assertEqual(self.duration_choice(reopened).get(), f"{hours} 小时")
+                reopened.destroy()
+        self.assertEqual(self.driver.ledger.state["spent"], 123)
+        self.driver.submit.assert_not_called()
+        self.driver.pause.assert_not_called()
+
+    def test_duration_choices_are_independent_between_items(self):
+        for index, hours in ((0, 8), (1, 24)):
+            dialog = self.dialog(index)
+            self.duration_choice(dialog).set(f"{hours} 小时")
+            with patch.object(app_ui.messagebox, "showerror") as error:
+                self.dialog_button(dialog, "保存规则").invoke()
+            error.assert_not_called()
+        self.assertEqual([rule.sellDuration for rule in self.app.rules], [8, 24])
+        for index, hours in ((0, 8), (1, 24)):
+            reopened = self.dialog(index)
+            self.assertEqual(self.duration_choice(reopened).get(), f"{hours} 小时")
+            self.assertEqual(self.app.table.set(str(index), "sellDuration"), f"{hours} 小时")
+            reopened.destroy()
+
+    def test_cancelled_duration_edit_keeps_default_and_does_not_save(self):
+        dialog = self.dialog()
+        self.assertEqual(self.duration_choice(dialog).get(), "24 小时")
+        self.duration_choice(dialog).set("2 小时")
+        self.dialog_button(dialog, "取消").invoke()
+        self.assertEqual(self.app.rules[1].sellDuration, 24)
+        self.core.save_config.assert_not_called()
+        self.driver.update_config.assert_not_called()
+        reopened = self.dialog()
+        self.assertEqual(self.duration_choice(reopened).get(), "24 小时")
+        reopened.destroy()
+
     def test_buy_editor_shows_run_and_remaining_quantity_while_editing(self):
         dialog = self.dialog()
         labels = [w for w in self.widgets(dialog) if isinstance(w, app_ui.ttk.Label)]
@@ -1121,7 +1313,7 @@ class HiddenTkLayoutTests(unittest.TestCase):
                         "本轮已买" in str(self.root.getvar(w.cget("textvariable"))))
         self.assertIn("本轮已买 1 个", self.root.getvar(progress.cget("textvariable")))
         self.assertIn("还可买 0 个", self.root.getvar(progress.cget("textvariable")))
-        label = next(w for w in labels if w.cget("text") == "本轮买入上限")
+        label = next(w for w in labels if w.cget("text") == "本阶段买入上限")
         entry = next(w for w in label.master.grid_slaves(row=int(label.grid_info()["row"]), column=1)
                      if isinstance(w, app_ui.ttk.Entry))
         entry.delete(0, "end")
@@ -1205,22 +1397,411 @@ class HiddenTkLayoutTests(unittest.TestCase):
             delete.assert_not_called()
         self.assertEqual(self.app.table.selection(), ("1",))
 
-    def test_added_progress_column_does_not_toggle_strategy(self):
+    def test_duration_and_progress_columns_do_not_shift_strategy_toggle(self):
         self.app._toggle_rule = Mock()
         self.app.edit_rule = Mock()
         event = SimpleNamespace(x=1, y=1)
+        columns = tuple(self.app.table["columns"])
+        for column in ("sellDuration", "sellProgress"):
+            with self.subTest(column=column), \
+                    patch.object(self.app.table, "identify_region", return_value="cell"), \
+                    patch.object(self.app.table, "identify_row", return_value="0"), \
+                    patch.object(self.app.table, "identify_column", return_value=f"#{columns.index(column) + 1}"):
+                self.app.toggle_rule(event)
+                self.app._toggle_rule.assert_not_called()
+                self.app._double_rule(event)
+                self.app.edit_rule.assert_called_once()
+                self.app.edit_rule.reset_mock()
         with patch.object(self.app.table, "identify_region", return_value="cell"), \
                 patch.object(self.app.table, "identify_row", return_value="0"), \
-                patch.object(self.app.table, "identify_column", return_value="#10"):
-            self.app.toggle_rule(event)
-            self.app._toggle_rule.assert_not_called()
-            self.app._double_rule(event)
-            self.app.edit_rule.assert_called_once()
-        with patch.object(self.app.table, "identify_region", return_value="cell"), \
-                patch.object(self.app.table, "identify_row", return_value="0"), \
-                patch.object(self.app.table, "identify_column", return_value="#11"):
+                patch.object(self.app.table, "identify_column", return_value=f"#{columns.index('strategyEnabled') + 1}"):
             self.app.toggle_rule(event)
         self.app._toggle_rule.assert_called_once_with(0, "strategyEnabled")
+
+    def test_second_page_toggle_and_sorted_delete_keep_the_original_rule_identity(self):
+        self.app.rules = [desktop.Rule(3371 + index, sellBatch=5, maxListed=20) for index in range(23)]
+        self.app.refresh_rules()
+        self.app._change_table_page(self.app.table, 1)
+        self.app.table.selection_set("12")
+        with patch.object(app_ui.messagebox, "showerror", side_effect=AssertionError("unexpected validation dialog")):
+            self.app._toggle_rule(12, "sellEnabled")
+        self.assertFalse(self.app.rules[12].sellEnabled)
+        self.assertTrue(all(rule.sellEnabled for index, rule in enumerate(self.app.rules) if index != 12))
+        self.app._sort_table(self.app.table, "itemId")
+        self.app._sort_table(self.app.table, "itemId")
+        self.assertEqual(self.app.table.selection(), ("12",))
+        selected_id = self.app.rules[12].itemId
+        with patch.object(app_ui.messagebox, "askyesno", return_value=True):
+            self.app.delete_rule()
+        self.assertNotIn(selected_id, [rule.itemId for rule in self.app.rules])
+        self.assertEqual(len(self.app.rules), 22)
+        self.assertIsNone(self.app.table._pager["selected"])
+
+    def rule_click(self, index, state=0, column="itemId"):
+        event = SimpleNamespace(x=1, y=1, state=state)
+        with patch.object(self.app.table, "identify_region", return_value="cell"), \
+                patch.object(self.app.table, "identify_row", return_value=str(index)), \
+                patch.object(self.app, "_rule_column", return_value=column):
+            return self.app.toggle_rule(event)
+
+    def many_rules(self):
+        self.app.rules = [desktop.Rule(3371 + index, sellBatch=5, maxListed=20) for index in range(23)]
+        self.app.refresh_rules()
+
+    def test_rule_search_trims_id_substrings_and_finds_rules_beyond_current_page(self):
+        self.many_rules()
+        rules, config, applied = self.app.rules, self.app.config, self.driver.config
+        self.app._change_table_page(self.app.table, 2)
+        with patch.object(self.app, "_refresh_history_choices") as history, \
+                patch.object(self.app, "_refresh_market") as market:
+            self.app.rule_search.set("  3383  ")
+        self.assertEqual(self.app.table.get_children(), ("12",))
+        self.assertEqual(self.app.table.set("12", "itemId"), "3383")
+        self.assertEqual(self.app._rule_row_id("12"), 3383)
+        self.assertEqual(self.app.table._pager["page"], 0)
+        self.assertIs(self.app.rules, rules)
+        self.assertIs(self.app.config, config)
+        self.assertIs(self.driver.config, applied)
+        self.core.save_config.assert_not_called()
+        self.driver.update_config.assert_not_called()
+        self.driver.submit.assert_not_called()
+        history.assert_not_called()
+        market.assert_not_called()
+        self.app.rule_search.set("  338  ")
+        self.assertEqual([row.identity for row in self.app.table._pager["rows"]], list(range(3380, 3390)))
+
+    def test_rule_search_matches_chinese_and_casefolded_names_and_whitespace_clears(self):
+        self.many_rules()
+        self.app.item_names = {3372: "空瓶", 3383: "铜质空瓶", 3392: "Silver HERB", 3393: "Straße"}
+        for query, expected in ((" 瓶 ", {3372, 3383}), (" herb ", {3392}), (" STRASSE ", {3393})):
+            with self.subTest(query=query):
+                self.app.rule_search.set(query)
+                self.assertEqual({row.identity for row in self.app.table._pager["rows"]}, expected)
+        self.app.rule_search.set("   ")
+        self.assertEqual(len(self.app.table._pager["rows"]), 23)
+
+    def test_rule_search_empty_result_clears_rows_selection_anchor_and_escape_restores_rules(self):
+        self.many_rules()
+        self.app._select_all_rules()
+        self.app.table._pager["anchor"] = 3371
+        self.app.rule_search.set("无匹配名称")
+        self.root.update()
+        self.assertEqual(self.app.table.get_children(), ())
+        self.assertEqual(self.app._selected_rule_ids(), set())
+        self.assertIsNone(self.app.table._pager["selected"])
+        self.assertIsNone(self.app.table._pager["anchor"])
+        self.assertEqual(int(self.app.table.cget("height")), 1)
+        self.assertIn("没有匹配", self.app.rule_hint.get())
+        self.app.rule_search_entry.focus_force()
+        self.app.rule_search_entry.event_generate("<Escape>")
+        self.root.update()
+        self.assertEqual(self.app.rule_search.get(), "")
+        self.assertEqual(len(self.app.table._pager["rows"]), 23)
+        self.assertEqual(self.app._selected_rule_ids(), set())
+
+    def test_rule_search_ctrl_a_selects_all_matching_pages_and_drops_hidden_selection(self):
+        self.many_rules()
+        self.app._select_all_rules()
+        self.app.rule_search.set("8")
+        matching = {3378, *range(3380, 3390)}
+        self.assertEqual(self.app._selected_rule_ids(), matching)
+        self.app.table.selection_remove(*self.app.table.selection())
+        self.app._select_all_rules()
+        self.assertEqual(self.app._selected_rule_ids(), matching)
+        self.app._change_table_page(self.app.table, 1)
+        self.assertEqual(self.app.table.selection(), ("18",))
+        self.assertEqual(int(self.app.table.cget("height")), 1)
+        self.app.rule_search.set("3383")
+        self.assertEqual(self.app._selected_rule_ids(), {3383})
+        self.app._clear_rule_search()
+        self.assertEqual(self.app._selected_rule_ids(), {3383})
+        self.app._select_all_rules()
+        self.assertEqual(len(self.app._selected_rule_ids()), 23)
+
+    def test_rule_search_sort_and_wheel_keep_pagination_and_toggle_original_id(self):
+        self.many_rules()
+        self.app.rule_search.set("8")
+        self.app._sort_table(self.app.table, "itemId")
+        self.app._sort_table(self.app.table, "itemId")
+        self.assertEqual(self.app.table.get_children()[0], "18")
+        self.rule_click(18, column="sellEnabled")
+        self.assertFalse(self.app.rules[18].sellEnabled)
+        self.assertTrue(all(rule.sellEnabled for n, rule in enumerate(self.app.rules) if n != 18))
+        self.app._page_wheel(self.app.table, SimpleNamespace(delta=-120, state=0))
+        self.assertEqual(self.app.table._pager["page"], 1)
+        self.assertEqual(self.app.table.get_children(), ("7",))
+        self.assertEqual(int(self.app.table.cget("height")), 1)
+        self.assertEqual(self.app.table._pager["sort"], ("itemId", True))
+
+    def test_rule_search_batch_delete_never_deletes_hidden_previously_selected_rules(self):
+        self.many_rules()
+        original = list(self.app.rules)
+        self.app._select_all_rules()
+        self.app.rule_search.set("3383")
+        with patch.object(app_ui.messagebox, "askyesno", return_value=True):
+            self.app.delete_rule()
+        self.assertEqual(self.app.rules, [rule for rule in original if rule.itemId != 3383])
+        self.assertEqual(len(self.app.rules), 22)
+        self.assertEqual(self.app.table.get_children(), ())
+        self.assertEqual(self.app._selected_rule_ids(), set())
+
+    def test_rule_search_name_refresh_rechecks_matches_without_restoring_hidden_selection(self):
+        self.many_rules()
+        self.app.item_names = {3383: "空瓶"}
+        self.app.rule_search.set("空瓶")
+        self.app._select_all_rules()
+        with patch.object(Path, "write_text"), patch.object(app_ui.os, "replace"):
+            self.app.update_names([{"id": 3383, "name": "草药"}, {"id": 3393, "name": "特效空瓶"}])
+        self.assertEqual(self.app.table.get_children(), ("22",))
+        self.assertEqual(self.app._selected_rule_ids(), set())
+        self.core.save_config.assert_not_called()
+        self.driver.update_config.assert_not_called()
+
+    def test_rule_search_context_delete_keeps_captured_id_after_filter_change_and_reindex(self):
+        self.many_rules()
+        self.app.rule_search.set("3383")
+        delete = self.context_command(12, 1)
+        self.app.rules = self.app.rules[1:]
+        self.app.rule_search.set("3372")
+        self.app.refresh_rules()
+        expected = [rule for rule in self.app.rules if rule.itemId != 3383]
+        with patch.object(app_ui.messagebox, "askyesno", return_value=True):
+            delete()
+        self.assertEqual(self.app.rules, expected)
+        self.assertEqual(self.app.table.set("0", "itemId"), "3372")
+
+    def test_rule_search_edit_id_or_add_hidden_rule_does_not_select_wrong_visible_row(self):
+        self.many_rules()
+        self.app.rule_search.set("3383")
+        dialog = self.dialog(12)
+        entry = next(w for w in self.widgets(dialog) if isinstance(w, app_ui.ttk.Entry))
+        entry.delete(0, "end")
+        entry.insert(0, "9900")
+        save = next(w for w in self.widgets(dialog) if isinstance(w, app_ui.ttk.Button) and w.cget("text") == "保存规则")
+        with patch.object(app_ui.messagebox, "showerror", side_effect=AssertionError("unexpected validation dialog")):
+            save.invoke()
+        self.assertEqual(self.app.rules[12].itemId, 9900)
+        self.assertEqual(self.app.table.get_children(), ())
+        self.assertEqual(self.app._selected_rule_ids(), set())
+        dialog = self.dialog(adding=True)
+        entry = next(w for w in self.widgets(dialog) if isinstance(w, app_ui.ttk.Entry))
+        entry.insert(0, "9901")
+        save = next(w for w in self.widgets(dialog) if isinstance(w, app_ui.ttk.Button) and w.cget("text") == "保存规则")
+        with patch.object(app_ui.messagebox, "showerror", side_effect=AssertionError("unexpected validation dialog")):
+            save.invoke()
+        self.assertEqual(self.app.rules[-1].itemId, 9901)
+        self.assertEqual(self.app.table.get_children(), ())
+        self.assertEqual(self.app._selected_rule_ids(), set())
+        self.assertEqual(self.app.rule_search.get(), "3383")
+
+    def test_rule_search_controls_and_actions_fit_minimum_window(self):
+        self.root.geometry("760x520")
+        self.root.update()
+        caption = self.app.rule_search_entry.master.master
+        for widget in self.widgets(caption):
+            if isinstance(widget, (app_ui.ttk.Entry, app_ui.ttk.Button)):
+                self.assertGreaterEqual(widget.winfo_rootx(), self.root.winfo_rootx())
+                self.assertLessEqual(widget.winfo_rootx() + widget.winfo_width(), self.root.winfo_rootx() + 760)
+                self.assertGreater(widget.winfo_width(), 1)
+        title = next(w for w in caption.winfo_children() if isinstance(w, app_ui.ttk.Label) and w.cget("text") == "物品规则")
+        self.assertLess(title.winfo_rootx(), self.app.rule_search_entry.winfo_rootx())
+        self.assertLess(abs(title.winfo_rooty() - self.app.rule_search_entry.winfo_rooty()), 15)
+
+    def context_command(self, index, command):
+        with patch.object(self.app.table, "identify_region", return_value="cell"), \
+                patch.object(self.app.table, "identify_row", return_value=str(index)), \
+                patch.object(app_ui.tk, "Menu") as menu:
+            self.app._rule_menu(SimpleNamespace(x=1, y=1, x_root=2, y_root=2))
+        return menu.return_value.add_command.call_args_list[command].kwargs["command"]
+
+    def test_ctrl_shift_and_ctrl_a_preserve_identity_across_pages(self):
+        self.many_rules()
+        self.rule_click(1)
+        self.rule_click(3, state=4, column="enabled")
+        self.assertTrue(all(rule.enabled for rule in self.app.rules))
+        self.app._change_table_page(self.app.table, 1)
+        self.rule_click(12, state=4)
+        self.assertEqual(self.app._selected_rule_ids(), {3372, 3374, 3383})
+        self.app._change_table_page(self.app.table, 0)
+        self.assertEqual(self.app.table.selection(), ("1", "3"))
+        self.app._change_table_page(self.app.table, 1)
+        self.rule_click(15, state=1)
+        self.assertEqual(self.app._selected_rule_ids(), set(range(3383, 3387)))
+        self.app._select_all_rules()
+        self.assertEqual(len(self.app._selected_rule_ids()), 23)
+        labels = [widget.cget("text") for widget in self.app.table._pager["frame"].winfo_children()
+                  if isinstance(widget, app_ui.ttk.Label)]
+        self.assertTrue(any("已选 23 项（跨页保留）" in text for text in labels))
+        self.rule_click(11)
+        self.assertEqual(self.app._selected_rule_ids(), {3382})
+
+    def test_batch_delete_confirms_once_and_survives_sort_refresh_and_reindex(self):
+        self.many_rules()
+        self.rule_click(1)
+        self.rule_click(3, state=4)
+        self.app._change_table_page(self.app.table, 1)
+        self.rule_click(12, state=4)
+        selected = {3372, 3374, 3383}
+        self.app._sort_table(self.app.table, "itemId")
+        self.app._sort_table(self.app.table, "itemId")
+        # An unrelated removal reuses each render iid; item identities remain selected.
+        self.app.rules = self.app.rules[1:]
+        self.app.refresh_rules()
+        self.app._latest_snapshot["runSpent"] = 99
+        self.app._refresh_rule_progress()
+        expected = [rule for rule in self.app.rules if rule.itemId not in selected]
+        with patch.object(app_ui.messagebox, "askyesno", return_value=True) as confirm:
+            self.app.delete_rule()
+        confirm.assert_called_once()
+        self.assertIn("3 个", confirm.call_args.args[1])
+        self.assertEqual(self.app.rules, expected)
+        self.assertEqual(self.app._latest_snapshot["runSpent"], 99)
+        self.driver.pause.assert_not_called()
+        self.assertEqual(self.app._selected_rule_ids(), set())
+
+    def test_cancel_batch_delete_and_multiselect_edit_leave_rules_unchanged(self):
+        self.many_rules()
+        self.app._select_all_rules()
+        original = list(self.app.rules)
+        with patch.object(app_ui.messagebox, "askyesno", return_value=False) as confirm:
+            self.app.delete_rule()
+        confirm.assert_called_once()
+        self.core.save_config.assert_not_called()
+        with patch.object(app_ui.tk, "Toplevel") as dialog:
+            self.app.edit_rule()
+        dialog.assert_not_called()
+        self.assertIn("只选一个", self.app.status.get())
+        self.assertEqual(self.app.rules, original)
+
+    def test_context_delete_only_hits_captured_row_after_sort_and_reindex(self):
+        self.many_rules()
+        self.rule_click(1)
+        self.rule_click(3, state=4)
+        self.app._change_table_page(self.app.table, 1)
+        delete = self.context_command(12, 1)
+        self.app.rules = self.app.rules[1:]
+        self.app.refresh_rules()
+        self.app._sort_table(self.app.table, "itemId")
+        expected = [rule for rule in self.app.rules if rule.itemId != 3383]
+        with patch.object(app_ui.messagebox, "askyesno", return_value=True) as confirm:
+            delete()
+        confirm.assert_called_once()
+        self.assertEqual(self.app.rules, expected)
+        self.assertEqual(self.app._selected_rule_ids(), {3372, 3374})
+
+    def test_context_edit_captures_id_and_blank_context_does_nothing(self):
+        edit = self.context_command(1, 0)
+        self.app.rules = self.app.rules[1:]
+        self.app.refresh_rules()
+        with patch.object(self.app, "edit_rule") as editor:
+            edit()
+        editor.assert_called_once_with(target_id=3372)
+        with patch.object(self.app.table, "identify_region", return_value="nothing"), \
+                patch.object(app_ui.tk, "Menu") as menu:
+            self.app._rule_menu(SimpleNamespace(x=1, y=500))
+        menu.assert_not_called()
+
+    def test_removed_context_target_never_deletes_a_reused_row(self):
+        delete = self.context_command(0, 1)
+        self.app.rules = self.app.rules[1:]
+        self.app.refresh_rules()
+        with patch.object(app_ui.messagebox, "askyesno") as confirm:
+            delete()
+        confirm.assert_not_called()
+        self.assertEqual([rule.itemId for rule in self.app.rules], [3372])
+        self.core.save_config.assert_not_called()
+
+    def test_open_editor_resolves_original_item_id_when_saving_after_reindex(self):
+        dialog = self.dialog(1)
+        self.app.rules = self.app.rules[1:]
+        self.app.refresh_rules()
+        save = next(widget for widget in self.widgets(dialog)
+                    if isinstance(widget, app_ui.ttk.Button) and widget.cget("text") == "保存规则")
+        with patch.object(app_ui.messagebox, "showerror", side_effect=AssertionError("unexpected validation dialog")):
+            save.invoke()
+        self.assertEqual([rule.itemId for rule in self.app.rules], [3372])
+        self.assertEqual(len(self.core.save_config.call_args_list), 1)
+
+    def test_removed_editor_target_cannot_overwrite_another_rule(self):
+        dialog = self.dialog(0)
+        self.app.rules = self.app.rules[1:]
+        self.app.refresh_rules()
+        save = next(widget for widget in self.widgets(dialog)
+                    if isinstance(widget, app_ui.ttk.Button) and widget.cget("text") == "保存规则")
+        with patch.object(app_ui.messagebox, "showerror") as error:
+            save.invoke()
+        error.assert_called_once()
+        self.assertIn("已删除", error.call_args.args[1])
+        self.assertEqual([rule.itemId for rule in self.app.rules], [3372])
+        self.core.save_config.assert_not_called()
+        dialog.destroy()
+
+    def test_all_checkbuttons_use_checkmark_images_and_keep_ttk_behavior(self):
+        dialog = self.dialog(0)
+        checks = [widget for widget in self.widgets(self.root) if isinstance(widget, app_ui.ttk.Checkbutton)]
+        self.assertEqual(len(checks), 5)  # Jump plus the four existing rule switches.
+        style = app_ui.ttk.Style(self.root)
+        def elements(layout):
+            for name, options in layout:
+                yield name
+                yield from elements(options.get("children", ()))
+        self.assertIn("App.Check.indicator", set(elements(style.layout("TCheckbutton"))))
+        self.assertNotIn("Checkbutton.indicator", set(elements(style.layout("TCheckbutton"))))
+        for control in checks:
+            variable = control.cget("variable")
+            before = self.root.getvar(variable)
+            control.invoke()
+            self.assertNotEqual(self.root.getvar(variable), before)
+            control.state(["disabled"])
+            current = self.root.getvar(variable)
+            control.invoke()
+            self.assertEqual(self.root.getvar(variable), current)
+        self.assertEqual(app_ui.CHECKED, "✔")
+        self.assertNotEqual(self.app._check_images[0].get(6, 11), self.app._check_images[1].get(6, 11))
+        dialog.destroy()
+
+    def test_both_main_tables_shrink_to_the_current_page_at_all_count_boundaries(self):
+        for count in (0, 1, 9, 10, 11, 20, 21):
+            self.app.rules = [desktop.Rule(3371 + index) for index in range(count)]
+            self.app._market_display = None
+            self.app.refresh_rules()
+            items = [{"id": 3371 + index, "name": f"测试物品{index}", "price": 120, "rawPrice": 100,
+                      "available": 20, "owned": 3, "bag": 5, "priceStatus": "valid"} for index in range(count)]
+            self.app._snapshot({"ah": True, "items": items, "nextScan": 180})
+            for page in range(max(1, (count + 9) // 10)):
+                with self.subTest(count=count, page=page):
+                    for table in (self.app.table, self.app.market):
+                        self.app._change_table_page(table, page)
+                    self.root.geometry("1120x900")
+                    self.root.update()
+                    for table in (self.app.table, self.app.market):
+                        self.assertEqual(int(table.cget("height")), max(1, min(10, count - page * 10)))
+                        self.assertEqual(table.winfo_height(), table.winfo_reqheight())
+                        if table.get_children():
+                            _, y, _, height = table.bbox(table.get_children()[-1])
+                            self.assertGreater(height, 0)
+                            self.assertLessEqual(y + height, table.winfo_height())
+
+    def test_small_window_can_scroll_to_both_pagers_while_table_wheel_only_changes_page(self):
+        self.app.rules = [desktop.Rule(3371 + index) for index in range(21)]
+        self.app.refresh_rules()
+        items = [{"id": 3371 + index, "name": f"测试物品{index}", "price": 120, "rawPrice": 100,
+                  "available": 20, "owned": 3, "bag": 5, "priceStatus": "valid"} for index in range(21)]
+        self.app._snapshot({"ah": True, "items": items, "nextScan": 180})
+        self.root.geometry("760x520")
+        self.root.update()
+        canvas = self.app.workspace.canvas
+        for table in (self.app.table, self.app.market):
+            pager = table._pager["frame"]
+            relative_bottom = pager.winfo_rooty() + pager.winfo_height() - self.app.workspace.content.winfo_rooty()
+            canvas.yview_moveto(max(0, relative_bottom - canvas.winfo_height()) / self.app.workspace.content.winfo_height())
+            self.root.update()
+            self.assertGreaterEqual(pager.winfo_rooty(), canvas.winfo_rooty())
+            self.assertLessEqual(pager.winfo_rooty() + pager.winfo_height(), canvas.winfo_rooty() + canvas.winfo_height())
+            before = canvas.yview()
+            table.event_generate("<MouseWheel>", delta=-120)
+            self.assertEqual(table._pager["page"], 1)
+            self.assertEqual(canvas.yview(), before)
 
     def trade_rows(self, start, end):
         return [{"id": i, "kind": "purchase", "itemId": 3371, "quantity": 1,
@@ -1336,7 +1917,7 @@ class HiddenTkLayoutTests(unittest.TestCase):
         self.app.accounting_day.set(datetime.now().strftime("%Y-%m-%d"))
         self.app.load_accounting()
         self.assertTrue(self.app._accounting_requested)
-        self.app._read.assert_called_with("accounting", (datetime.now().strftime("%Y-%m-%d"), None))
+        self.app._read.assert_called_with("accounting", (datetime.now().strftime("%Y-%m-%d"), None), automatic=False)
 
     def test_main_market_does_not_show_lifetime_trade_totals(self):
         self.assertNotIn("bought", self.app.market["columns"])

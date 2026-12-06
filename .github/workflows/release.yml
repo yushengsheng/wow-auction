@@ -22,6 +22,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # Upgrade regression loads the previous public release tag.
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.14.0'
@@ -36,6 +38,9 @@ jobs:
           "WAA_ACCOUNTING_TEST_ROOT=$task/accounting" >> $env:GITHUB_ENV
           "WAA_HISTORY_TEST_ROOT=$task/history" >> $env:GITHUB_ENV
           "WAA_TRADE_LOG_TEST_ROOT=$task/tradelog" >> $env:GITHUB_ENV
+          "WAA_INSTALLER_TEST_ROOT=$task/installer" >> $env:GITHUB_ENV
+          "WAA_CONNECTION_TEST_ROOT=$task/connection" >> $env:GITHUB_ENV
+          "WAA_UPGRADE_TEST_ROOT=$task/upgrade" >> $env:GITHUB_ENV
           "WAA_UI_TEST_ROOT=$task/ui" >> $env:GITHUB_ENV
           New-Item -ItemType Directory -Path "$task/ui" | Out-Null
       - name: Install pinned build dependency

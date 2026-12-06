@@ -129,8 +129,8 @@ class AccountingTests(unittest.TestCase):
 
     def test_export_failure_recovers_from_committed_database(self):
         with patch("accounting.os.replace", side_effect=OSError("simulated export failure")):
-            with self.assertRaises(OSError):
-                self.store.observe({"receipts": [receipt()]})
+            self.assertEqual(self.store.observe({"receipts": [receipt()]}), 1)
+            self.assertIn("导出暂不可用", self.store.warning())
         self.assertEqual(self.store.summary()["purchaseCount"], 1)
         other = AccountingStore(self.directory, clock=lambda: self.now[0])
         try:
@@ -141,28 +141,25 @@ class AccountingTests(unittest.TestCase):
         finally:
             other.close()
 
-    def test_invalid_later_receipt_rolls_back_entire_batch_and_basis(self):
-        with self.assertRaises(AccountingError):
-            self.store.observe({"receipts": [receipt(), receipt("2", total=-1)]})
-        self.assertEqual(self.store.summary()["purchaseCount"], 0)
-        self.assertEqual(self.store.quote(3371, 1, 100, cost_copper=7)["costSource"], "manual")
-        self.assertEqual(list(self.directory.glob("Logs/*/accounting.v2.jsonl")), [])
+    def test_invalid_later_receipt_is_isolated_without_undoing_valid_basis(self):
+        self.assertEqual(self.store.observe({"receipts": [receipt(), receipt("2", total=-1)]}), 1)
+        self.assertEqual(self.store.summary()["purchaseCount"], 1)
+        self.assertEqual(self.store.quote(3371, 1, 100, cost_copper=7)["costSource"], "actual_weighted")
+        self.assertEqual(self.store._db.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0], 1)
 
     def test_receipt_identity_conflict_preserves_original(self):
         self.store.observe({"receipts": [receipt()]})
-        with self.assertRaises(AccountingError):
-            self.store.observe({"receipts": [receipt(total=101)]})
+        self.assertEqual(self.store.observe({"receipts": [receipt(total=101)]}), 0)
         self.assertEqual(self.store.summary()["purchaseCopper"], 100)
 
-    def test_prepare_intent_conflict_and_receipt_mismatch_fail_closed(self):
+    def test_prepare_intent_conflict_keeps_original_and_receipt_has_unknown_cost(self):
         value = post()
         prepare(self.store, value)
         changed = {**value, "qty": 2}
-        with self.assertRaises(AccountingError):
-            prepare(self.store, changed)
-        with self.assertRaises(AccountingError):
-            self.store.observe({"receipts": [changed]})
-        self.assertEqual(self.store.summary()["listingCount"], 0)
+        self.assertFalse(prepare(self.store, changed))
+        self.assertEqual(self.store.observe({"receipts": [changed]}), 1)
+        self.assertEqual(self.store.summary()["listingCount"], 1)
+        self.assertIsNone(self.store.entries()[0]["costCopper"])
 
     def test_new_buy_and_config_cannot_change_past_sale(self):
         self.store.observe({"receipts": [receipt()]})
@@ -198,8 +195,7 @@ class AccountingTests(unittest.TestCase):
         self.assertFalse(missing.exists())
 
     def test_actual_fee_requires_evidence_and_preserves_integer_copper(self):
-        with self.assertRaises(AccountingError):
-            self.store.observe({"ownedComplete": True, "owned": [sale(feeCopper=3)]})
+        self.assertEqual(self.store.observe({"ownedComplete": True, "owned": [sale(feeCopper=3)]}), 0)
         self.store.observe({"ownedComplete": True, "owned": [sale(feeCopper=3, feeEvidenceId="invoice:opaque")]})
         row = self.store.entries()[0]
         self.assertEqual((row["feeCopper"], row["feeSource"]), (3, "actual"))
@@ -428,9 +424,8 @@ class AccountingTests(unittest.TestCase):
         self.store.observe(snapshot)
         self.assertEqual(self.store.summary()["grossCopper"], 82)
 
-    def test_aggregate_rejects_conflicting_item_identity_atomically(self):
-        with self.assertRaises(AccountingError):
-            self._observe_rows([sale(qty=2, total=82), sale(item=3372, qty=3, total=123)])
+    def test_aggregate_isolates_conflicting_item_identity(self):
+        self.assertEqual(self._observe_rows([sale(qty=2, total=82), sale(item=3372, qty=3, total=123)]), 0)
         self.assertEqual(self.store.summary()["saleCount"], 0)
 
     def test_legacy_repair_export_failure_recovers_without_duplicate_adjustment(self):
@@ -485,8 +480,11 @@ class AccountingTests(unittest.TestCase):
         snapshot, old, review, old_export = self._legacy_multiple_rows()
         old_bytes = old_export.read_bytes()
         with patch('accounting.os.replace', side_effect=OSError('simulated migration export failure')):
-            with self.assertRaises(OSError):
-                AccountingStore(self.directory, clock=lambda: self.now[0])
+            damaged_export = AccountingStore(self.directory, clock=lambda: self.now[0])
+            try:
+                self.assertIn("导出暂不可用", damaged_export.warning())
+            finally:
+                damaged_export.close()
         self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 2)
         self.assertEqual(self.store._db.execute('SELECT COUNT(*) FROM legacy_dirty_days').fetchone()[0], 1)
         other = AccountingStore(self.directory, clock=lambda: self.now[0])

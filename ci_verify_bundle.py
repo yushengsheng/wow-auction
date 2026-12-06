@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import zipfile
-from build_release import VERSION
+from build_release import BUNDLE_DIRECTORY, PORTABLE_LAUNCHER, VERSION, validate_bundle_members
 from desktop import APP_VERSION
 
 
@@ -18,13 +18,10 @@ if __name__ == "__main__":
     destination = task / "中文 空格解压"
     with zipfile.ZipFile(archive) as bundle:
         assert bundle.testzip() is None
-        for member in bundle.infolist():
-            path = Path(member.filename)
-            assert not path.is_absolute() and ".." not in path.parts
-            assert path.name.lower() not in {"config.json", "journal.json", "accounting.sqlite3", "bridge-cache.json", "names.json"}
-            assert not set(path.parts) & {"Logs", "备份", ".git", "测试文件夹"}
+        validate_bundle_members(bundle.namelist())
         bundle.extractall(destination)
-    app = destination / "WoWAuctionAssist"
+    app = destination / BUNDLE_DIRECTORY
+    assert (app / "启动助手.vbs").read_text(encoding="ascii") == PORTABLE_LAUNCHER
     metadata = json.loads((app / "BUILD_INFO.json").read_text())
     assert metadata["version"] == VERSION == APP_VERSION
     assert metadata["commit"] == os.environ["GITHUB_SHA"]

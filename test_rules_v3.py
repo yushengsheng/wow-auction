@@ -28,8 +28,8 @@ class UpgradeRulesTests(unittest.TestCase):
     def test_strategy_wire_roundtrip_and_integer_boundaries(self):
         for threshold in (0, 100, 100_000_000):
             rule = Rule.parse({**asdict(Rule(3372)), "strategyEnabled": True, "strategyThreshold": threshold})
-            self.assertEqual(len(rule.wire().split(",")), 19)
-            self.assertEqual(rule.wire().split(",")[17:], ["1", "0"])
+            self.assertEqual(len(rule.wire().split(",")), 20)
+            self.assertEqual(rule.wire().split(",")[17:19], ["1", "0"])
             self.assertEqual(Config.parse({"rules": [asdict(rule)]}).rules, (rule,))
         for change in ({"strategyEnabled": 1}, {"strategyEnabled": "false"}, {"strategyThreshold": True},
                        {"strategyThreshold": -1}, {"strategyThreshold": 100_000_001}, {"strategyThreshold": 1.5}):
@@ -95,17 +95,20 @@ class UpgradeRulesTests(unittest.TestCase):
 
     def test_new_config_is_not_sent_to_old_addon(self):
         bridge = FakeBridge([snapshot(telemetry={"challenge": "a" * 32, "frameSeq": 1, "publishedAt": 0})])
-        with self.assertRaisesRegex(ValidationError, "新版规则"):
+        with self.assertRaisesRegex(ValidationError, "完整停止"):
             ProtocolClient(bridge).command("CONFIG", Config())
         self.assertEqual(bridge.commands, [])
+        self.assertEqual(bridge.actions, 0)
 
     def test_old_addon_action_does_not_prepare_unresolved_ledger(self):
         bridge = FakeBridge([snapshot(running=True, phase="ready", pending="buy",
             telemetry={"challenge": "a" * 32, "frameSeq": 1, "publishedAt": 0})])
         ledger = MemoryLedger()
-        with self.assertRaisesRegex(ValidationError, "新版规则"):
+        with self.assertRaisesRegex(ValidationError, "完整停止"):
             ProtocolClient(bridge, ledger=ledger).step()
         self.assertIsNone(ledger.state["pending"])
+        self.assertEqual(ledger.saves, [])
+        self.assertEqual(bridge.commands, [])
         self.assertEqual(bridge.actions, 0)
 
     def test_filtered_quote_accepts_both_inclusive_thresholds(self):

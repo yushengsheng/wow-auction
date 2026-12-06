@@ -4,20 +4,29 @@ Set appShell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 folder = fso.GetParentFolderName(WScript.ScriptFullName)
 executablePath = fso.BuildPath(folder, "WoWAuctionAssist.exe")
+scriptPath = fso.BuildPath(folder, "desktop.py")
 appShell.CurrentDirectory = folder
-If fso.FileExists(executablePath) Then
-    appShell.Run """" & executablePath & """", 1, False
+' A source checkout can also contain an older portable bundle.
+' Never let that executable shadow the updated source beside this launcher.
+If fso.FileExists(scriptPath) Then
+    On Error Resume Next
+    appShell.Run "pythonw.exe -B """ & scriptPath & """", 0, False
+    If Err.Number <> 0 Then
+        MsgBox "Cannot start the current source. Python 3 with tkinter is required: " & Err.Description, 16, "WoW Auction Assist"
+        WScript.Quit 1
+    End If
+    On Error GoTo 0
     WScript.Quit 0
 End If
-scriptPath = fso.BuildPath(folder, "desktop.py")
-If Not fso.FileExists(scriptPath) Then
-    MsgBox "desktop.py is missing.", 16, "WoW Auction Assist"
-    WScript.Quit 1
+If fso.FileExists(executablePath) Then
+    On Error Resume Next
+    appShell.Run """" & executablePath & """", 1, False
+    If Err.Number <> 0 Then
+        MsgBox "Cannot start WoWAuctionAssist.exe: " & Err.Description, 16, "WoW Auction Assist"
+        WScript.Quit 1
+    End If
+    On Error GoTo 0
+    WScript.Quit 0
 End If
-appShell.CurrentDirectory = folder
-On Error Resume Next
-appShell.Run "pythonw.exe -B """ & scriptPath & """", 0, False
-If Err.Number <> 0 Then
-    MsgBox "Python 3 with tkinter is required: " & Err.Description, 16, "WoW Auction Assist"
-    WScript.Quit 1
-End If
+MsgBox "desktop.py and WoWAuctionAssist.exe are missing.", 16, "WoW Auction Assist"
+WScript.Quit 1

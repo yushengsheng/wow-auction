@@ -1,4 +1,5 @@
 """Distinguish normal publication waits from broken anchors; bounded cache I/O."""
+import copy
 import struct
 import unittest
 from unittest.mock import Mock, patch
@@ -34,6 +35,63 @@ class PublicationStateTests(unittest.TestCase):
             reader.find(require_anchor=True, cache_only=True)
         self.assertNotIsInstance(raised.exception, MemoryFramePending)
         self.assertEqual(reader.last_stats['status'], 'anchor_unavailable')
+
+    def test_reclaimed_payload_during_publication_waits_for_current_frame(self):
+        for stage in ('string_header', 'envelope'):
+            with self.subTest(stage=stage):
+                reader, frame, segments = self.reader()
+                reader.addresses = [frame['address']]
+                value = copy.deepcopy(frame['value'])
+                value['seq'] += 1
+                value['telemetry']['frameSeq'] += 1
+                value['telemetry']['publishedAt'] += 1
+                raw = test_desktop.MemoryEnvelopeTests().frame(**value)
+                body = bytearray(24) + raw
+                struct.pack_into('<Q', body, 16, len(raw))
+                original_read = reader._read
+                trigger = 0x5000 if stage == 'string_header' else frame['address']
+                switched = False
+
+                def publish_then_collect(address, size, budget):
+                    nonlocal switched
+                    if address == trigger and not switched:
+                        switched = True
+                        segments[0x7000] = body
+                        struct.pack_into('<Q', segments[0x2000], 16, 0x7000)
+                        struct.pack_into('<d', segments[0x2000], 32, float(value['seq']))
+                        del segments[0x5000]
+                    return original_read(address, size, budget)
+
+                reader._read = publish_then_collect
+                reader._candidate = Mock(wraps=reader._candidate)
+                with self.assertRaises(MemoryFramePending):
+                    reader.find(require_anchor=True, minimum=frame, cache_only=True)
+                self.assertEqual(reader.last_stats['status'], 'frame_pending')
+                self.assertEqual(reader.last_stats['regions'], 0)
+                self.assertEqual(reader._candidate.call_count, 0 if stage == 'string_header' else 1)
+                reader._save_cache.assert_not_called()
+                current = reader.find(require_anchor=True, minimum=frame, cache_only=True)
+                self.assertEqual(current['value']['seq'], value['seq'])
+                self.assertEqual(current['address'], 0x7000 + 24)
+                self.assertTrue(reader.last_stats['anchor'])
+
+    def test_stable_invalid_payload_remains_unavailable_without_heap_fallback(self):
+        for damage in ('pointer', 'envelope'):
+            with self.subTest(damage=damage):
+                reader, frame, segments = self.reader()
+                reader.addresses = [frame['address']]
+                if damage == 'pointer':
+                    struct.pack_into('<Q', segments[0x2000], 16, 0x9000)
+                else:
+                    segments[0x5000][24] ^= 1
+                reader._candidate = Mock(wraps=reader._candidate)
+                with self.assertRaises(MemoryBridgeError) as raised:
+                    reader.find(require_anchor=True, cache_only=True)
+                self.assertNotIsInstance(raised.exception, MemoryFramePending)
+                self.assertEqual(reader.last_stats['status'], 'anchor_unavailable')
+                self.assertEqual(reader.last_stats['regions'], 0)
+                self.assertEqual(reader._candidate.call_count, 0 if damage == 'pointer' else 1)
+                reader._save_cache.assert_not_called()
 
     def test_wrong_nonce_remains_pending_and_never_falls_back_to_cached_string(self):
         reader, _, _ = self.reader()

@@ -169,12 +169,171 @@ class PassiveDiscoveryProgressTests(unittest.TestCase):
         memory.bind(old)
         for _ in range(24):
             old_candidate, _ = self.attempt(memory)
+            # A probe may itself complete passive recovery as frame sizes and
+            # candidate-validation costs change; only a verified live anchor wins.
+            if old_candidate is not None and old_candidate["value"]["session"] == "new-session":
+                self.assertEqual(old_candidate["address"], fresh["address"])
+                self.assertTrue(memory.reader.last_stats["anchor"])
+                return
             self.assertEqual(old_candidate["value"]["session"], "old-session")
             result, _ = self.attempt(memory, exclude_session="old-session")
             if result is not None:
                 self.assertEqual(result["address"], fresh["address"])
                 return
         self.fail("the frozen old-frame probe repeatedly erased passive recovery progress")
+
+    def test_multiple_frozen_sessions_do_not_hide_a_later_live_anchor(self):
+        memory = VirtualMemory()
+        old = memory.frame("frozen-a", 0)
+        memory.frame("frozen-b", 2)
+        fresh = memory.frame("live-session", 23)
+        memory.bind(old)
+        candidate, _ = self.eventually_find(memory, exclude_session="frozen-a")
+        self.assertEqual(candidate["value"]["session"], "frozen-b")
+        # Two cached frames plus the live anchor need room for full envelope
+        # validation; each pass still covers far less than the 32-chunk map.
+        result, _ = self.eventually_find(memory, exclude_sessions={"frozen-a", "frozen-b"},
+                                       byte_limit=5 * memory.chunk)
+        self.assertEqual(result["address"], fresh["address"])
+
+    def test_explicit_exclusions_are_combined_with_unreadable_current_anchor(self):
+        memory = VirtualMemory()
+        old_a = memory.frame("frozen-a", 0)
+        old_b = memory.frame("frozen-b", 2)
+        current = memory.frame("unreadable-current", 4)
+        fresh = memory.frame("live-session", 23)
+        memory.bind(current)
+        memory.reader.addresses.extend([old_a["address"], old_b["address"]])
+        memory.put(memory.reader.anchor["table"] + 24, bytes(8))
+        result, _ = self.eventually_find(memory, exclude_session="frozen-a", exclude_sessions=("frozen-b",),
+                                         byte_limit=8 * memory.chunk)
+        self.assertEqual(result["address"], fresh["address"])
+
+    def test_exclusion_order_does_not_restart_bounded_scan_progress(self):
+        memory = VirtualMemory()
+        fresh = memory.frame("live-session", 23)
+        all_scans = []
+        for attempt in range(24):
+            sessions = ("frozen-a", "frozen-b") if attempt % 2 else ("frozen-b", "frozen-a")
+            result, scans = self.attempt(memory, exclude_sessions=sessions)
+            all_scans.extend(scans)
+            if result is not None:
+                self.assertEqual(result["address"], fresh["address"])
+                self.assertGreater(len(set(all_scans)), 4)
+                break
+        else:
+            self.fail("reordered exclusions restarted discovery before the live session")
+
+    def test_exclusion_collection_is_validated_before_reading(self):
+        cases = (
+            {"exclude_sessions": "old"}, {"exclude_sessions": b"old"},
+            {"exclude_sessions": 3}, {"exclude_sessions": [None]},
+            {"exclude_sessions": [""]}, {"exclude_sessions": ["x" * 129]},
+            {"exclude_sessions": ["旧会话"]}, {"exclude_session": "旧会话"},
+            {"exclude_sessions": [str(value) for value in range(33)]},
+            {"exclude_sessions": ("old" for _ in range(33))},
+            {"exclude_session": "extra", "exclude_sessions": [str(value) for value in range(32)]},
+            {"exclude_sessions": (), "rebind": False},
+        )
+        for index, options in enumerate(cases):
+            with self.subTest(case=index):
+                memory = VirtualMemory()
+                with self.assertRaises(MemoryBridgeError):
+                    memory.reader.find(**{"rebind": True, **options})
+                self.assertEqual(memory.reads, [])
+
+    def test_valid_bounded_iterables_do_not_persist_exclusions(self):
+        for collection in (list, tuple, set, frozenset, iter):
+            with self.subTest(collection=collection.__name__):
+                memory = VirtualMemory()
+                expected = memory.frame("live-session", 0)
+                sessions = [str(value) for value in range(32)]
+                result = memory.reader.find(rebind=True, discover=True, require_anchor=True,
+                                            exclude_sessions=collection(sessions))
+                self.assertEqual(result["address"], expected["address"])
+                self.assertFalse(hasattr(memory.reader, "exclude_sessions"))
+
+    def test_stale_watermarks_reach_live_anchor_across_bounded_requests(self):
+        memory = VirtualMemory(chunks=128)
+        frozen = [memory.frame(f"frozen-{index}", index * 2) for index in range(6)]
+        fresh = memory.frame("live-session", 100)
+        memory.bind(frozen[0])
+        watermarks, seen, all_scans = {}, [], []
+        for request in range(32):
+            excluded = set()
+            for _ in range(2):
+                result, scans = self.attempt(memory, stale_sessions=dict(watermarks),
+                    exclude_sessions=excluded, byte_limit=16 * memory.chunk)
+                all_scans.extend(scans)
+                if result is None:
+                    continue
+                session = result['value']['session']
+                if session == 'live-session':
+                    self.assertEqual(result['address'], fresh['address'])
+                    self.assertEqual(len(watermarks), 6)
+                    self.assertGreater(request, 0)
+                    self.assertGreater(len(set(all_scans)), 16)
+                    return
+                self.assertNotIn(session, seen)
+                seen.append(session)
+                # The bridge records this after a bounded wait finds no newer frame.
+                watermarks[session] = (result['value']['seq'], result['published'])
+                excluded.add(session)
+        self.fail('cross-request recovery did not reach the later live anchor')
+
+    def test_stale_session_can_publish_past_its_watermark_and_reconnect(self):
+        memory = VirtualMemory()
+        before = memory.frame('temporarily-paused', 0)
+        memory.bind(before)
+        options = {'rebind': True, 'discover': True, 'require_anchor': True, 'cache_only': True,
+                   'stale_sessions': {'temporarily-paused': (before['value']['seq'], before['published'])}}
+        with self.assertRaises(MemoryBridgeError):
+            memory.reader.find(**options)
+        current = memory.frame('temporarily-paused', 0, seq=8)
+        result = memory.reader.find(**options)
+        self.assertEqual(result['value']['seq'], current['value']['seq'])
+        self.assertTrue(memory.reader.last_stats['anchor'])
+
+    def test_stale_watermark_requires_both_sequence_and_time_to_advance(self):
+        for mark in ((8, 7), (7, 8)):
+            with self.subTest(mark=mark):
+                memory = VirtualMemory()
+                current = memory.frame('paused-session', 0, seq=8)
+                memory.bind(current)
+                with self.assertRaises(MemoryBridgeError):
+                    memory.reader.find(rebind=True, discover=True, require_anchor=True, cache_only=True,
+                                       stale_sessions={'paused-session': mark})
+
+    def test_stale_watermarks_validate_bounds_before_reading(self):
+        invalid = [[], 'session', {'': (1, 1)}, {'旧会话': (1, 1)}, {'x' * 129: (1, 1)},
+                   {1: (1, 1)}, {'session': 1}, {'session': (1,)}, {'session': (1, 1, 1)},
+                   {str(index): (1, 1) for index in range(129)}]
+        invalid.extend({'session': (seq, 1)} for seq in (True, 0, -1, 1.0, 2**53 + 1))
+        invalid.extend({'session': (1, published)} for published in
+                       (True, -1, float('nan'), float('inf'), 10**15, 10**1000, '1'))
+        for index, marks in enumerate(invalid):
+            with self.subTest(case=index):
+                memory = VirtualMemory()
+                with self.assertRaises(MemoryBridgeError):
+                    memory.reader.find(rebind=True, stale_sessions=marks)
+                self.assertEqual(memory.reads, [])
+        memory = VirtualMemory()
+        with self.assertRaises(MemoryBridgeError):
+            memory.reader.find(stale_sessions={})
+        expected = memory.frame('live-session', 0)
+        result = memory.reader.find(rebind=True, discover=True, require_anchor=True,
+                                    stale_sessions={str(index): [2**53, 0] for index in range(128)})
+        self.assertEqual(result['address'], expected['address'])
+
+    def test_stale_watermark_order_preserves_progress_and_changes_reset_it(self):
+        memory = VirtualMemory()
+        marks = {'first': (7, 7), 'second': (8, 8)}
+        _, first = self.attempt(memory, stale_sessions=marks)
+        _, second = self.attempt(memory, stale_sessions=dict(reversed(tuple(marks.items()))))
+        self.assertNotEqual(first[0], second[0])
+        marks['first'] = (8, 8)
+        _, restarted = self.attempt(memory, stale_sessions=marks)
+        self.assertEqual(restarted[0], first[0])
 
     def test_process_identity_or_excluded_session_change_restarts_progress(self):
         for change in ("identity", "exclude_session"):

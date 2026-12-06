@@ -12,7 +12,7 @@ import time
 import uuid
 import zlib
 
-from memory_bridge import MemoryBridgeError, MemoryFramePending, MemoryReader
+from memory_bridge import DISCOVERY_BYTES, DISCOVERY_SECONDS, MemoryBridgeError, MemoryFramePending, MemoryReader
 
 
 class BridgeError(RuntimeError):
@@ -246,9 +246,13 @@ class WindowsBridge:
     ZERO_KEY, ONE_KEY, COMMIT_KEY = 0x78, 0x79, 0x7A  # F9/F10/F11; F12 stays emergency stop.
     WM_ACTIVATEAPP, WM_KEYDOWN, WM_KEYUP, WM_CHAR = 0x001C, 0x0100, 0x0101, 0x0102
 
-    def __init__(self, game_exe: str, stop: threading.Event | None = None, emergency: F12Listener | None = None):
+    def __init__(self, game_exe: str, stop: threading.Event | None = None, emergency: F12Listener | None = None,
+                 *, use_cache: bool = True):
         if os.name != 'nt':
             raise BridgeError('后台桥仅支持 Windows')
+        if type(use_cache) is not bool:
+            raise BridgeError('缓存开关必须为布尔值')
+        self.use_cache = use_cache
         self.game_exe = canonical_game_path(game_exe)
         if not Path(self.game_exe).is_file():
             raise BridgeError('指定游戏程序不存在')
@@ -267,6 +271,8 @@ class WindowsBridge:
         self._last_frame = None
         self.last_read_stats = {}
         self._read_totals = None
+        self._snapshot_budget = None
+        self._stale_sessions = {}
         self.action_key, self.command_key = self.ACTION_KEY, self.COMMAND_KEY
         self.zero_key, self.one_key, self.commit_key = self.ZERO_KEY, self.ONE_KEY, self.COMMIT_KEY
         self._bind()
@@ -295,11 +301,78 @@ class WindowsBridge:
     def _check_stop(self):
         if self._closed:
             raise InputStopped('后台桥已关闭，未允许输入')
+        if getattr(self, '_stop_thread', None) == threading.get_ident():
+            return
         if self.emergency_pressed():
             self.stop.set()
             raise InputStopped('F12 紧急停止已锁存；请明确点击开始后再恢复')
         if self.stop.is_set():
             raise InputStopped('已停止后台操作')
+
+    @contextlib.contextmanager
+    def _stop_channel(self):
+        # Only this worker may finish a stop handshake; F12 remains latched.
+        previous = getattr(self, '_stop_thread', None)
+        self._stop_thread = threading.get_ident()
+        try:
+            yield
+        finally:
+            self._stop_thread = previous
+
+    def stop_snapshot(self):
+        with self._stop_channel():
+            return self.read_snapshot()
+
+    def send_stop(self, text):
+        parts = text.split('|') if isinstance(text, str) else []
+        hold = len(parts) == 4 and parts[2] == 'HOLD' and bool(parts[3]) and len(parts[3]) <= 128 and parts[3].isascii() and all(33 <= ord(c) <= 126 for c in parts[3])
+        if ((not hold and (len(parts) != 3 or parts[2] not in {'STOP', 'PAUSE', 'HOLDALL'})) or parts[0] != 'WAA1'
+                or not parts[1] or len(parts[1]) > 64 or not parts[1].isascii()
+                or not all(c.isalnum() or c in '_-' for c in parts[1])):
+            raise BridgeError('停止通道只允许精确的 STOP/PAUSE/HOLD/HOLDALL 指令')
+        self.last_command_submission = {"text": text, "submitted": False}
+        with self._stop_channel():
+            if not hold and getattr(self, '_last_frame', None) is not None:
+                frame = self._current_input_frame(require_anchor=True)
+                version = frame['value']['telemetry'].get('stopKeyVersion')
+                if type(version) is int and version == 1:
+                    self._send_stop_keys(text, parts, frame)
+                    return
+                if version is not None:
+                    raise BridgeError('插件专用停止按键协议不兼容，请升级游戏插件后再试')
+            try:
+                self.send_command(text)
+            except InputBusy as exc:
+                if hold:
+                    raise
+                raise InputBusy(f'{exc}；当前插件缺少专用停止按键协议，请升级游戏插件') from exc
+
+    def _send_stop_keys(self, text, parts, before):
+        self._update_keys(before['value'], require_stop=True)
+        payload = bytes([2 if parts[2] == 'HOLDALL' else 1]) + parts[1].encode('ascii')
+        packet = payload + (zlib.adler32(payload) & 0xffffffff).to_bytes(4, 'little')
+        sequence = [self.stop_key]
+        sequence.extend(self.one_key if bit == '1' else self.zero_key
+                        for byte in packet for bit in f'{byte:08b}')
+        sequence.append(self.commit_key)
+        messages = []
+        for key in sequence:
+            messages.extend([(self.WM_KEYDOWN, key, self._key_flags(key)),
+                             (self.WM_KEYUP, key, self._key_flags(key, True))])
+        # The first stop key already pauses Lua, even when packet delivery fails.
+        self.last_command_submission['submitted'] = True
+        self._burst(messages)
+        try:
+            complete = self._wait_frame(ack=parts[1], minimum=before, closed=True,
+                                        require_anchor=True, timeout=4)
+        except SnapshotUnavailable as exc:
+            raise BridgeError('专用停止按键已发送但确认锚点不可用，保留已发送状态并等待原请求回执') from exc
+        state = complete['value']['telemetry']
+        if (not self._newer_frame(complete, before) or complete['value'].get('ack') != parts[1]
+                or state.get('receiverReady') is True or state.get('receiverNonce')
+                or state.get('bootstrapActive') is True):
+            raise BridgeError('未获得本次专用停止按键的新帧关闭回执，已停止后续输入')
+        self._last_frame = complete
 
     def close(self):
         self._closed = True
@@ -346,15 +419,21 @@ class WindowsBridge:
             raise FocusError('需要唯一的指定版本游戏窗口')
         target = found[0]
         if self._target is not None and target != self._target:
+            self._stale_sessions = {}
             raise ProcessChanged('游戏进程或窗口已更换，等待重新建立只读通道')
         if self._reader is None:
             try:
-                runtime = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve()
-                self._reader = MemoryReader(target[1], self._check_stop, runtime.with_name('bridge-cache.json'))
+                cache_path = None
+                if getattr(self, 'use_cache', True):
+                    runtime = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve()
+                    cache_path = runtime.with_name('bridge-cache.json')
+                self._reader = MemoryReader(target[1], self._check_stop, cache_path)
             except MemoryBridgeError as exc:
                 raise BridgeError(str(exc)) from None
+            self._stale_sessions = {}
             self._target = target
         if not self._reader.alive():
+            self._stale_sessions = {}
             raise ProcessChanged('游戏进程已退出或重启，等待重新建立只读通道')
         return target[0]
 
@@ -423,6 +502,12 @@ class WindowsBridge:
 
     def _find(self, challenge=None, **kwargs):
         self.assert_ready()
+        budget = getattr(self, '_snapshot_budget', None)
+        if budget is not None:
+            remaining = self._snapshot_remaining()
+            kwargs['seconds'] = min(kwargs.get('seconds', DISCOVERY_SECONDS), remaining)
+            kwargs['byte_limit'] = min(kwargs.get('byte_limit', DISCOVERY_BYTES),
+                                      budget['bytes'] - self._read_totals['bytes'])
         try:
             frame = self._reader.find(challenge, **kwargs)
         except MemoryBridgeError as exc:
@@ -462,11 +547,11 @@ class WindowsBridge:
                 if (match.get('require_anchor') is True and self._has_live_anchor()
                         and self.last_read_stats.get('status') == 'anchor_unavailable'
                         and not isinstance(exc.__cause__, MemoryFramePending)):
-                    raise SnapshotUnavailable('当前锚点已不可用，等待驱动退避后被动恢复；未采用旧快照') from None
+                    raise SnapshotUnavailable('当前锚点已不可用，未采用旧快照') from None
                 self.delay(min(0.1 if isinstance(exc.__cause__, MemoryFramePending) else 0.05,
                                max(0, deadline - time.monotonic())))
 
-    def _update_keys(self, value):
+    def _update_keys(self, value, *, require_stop=False):
         keys = value['telemetry'].get('keys', {})
         if keys.get('mode') not in ('primary', 'fallback', 'unverified'):
             raise BridgeError('插件未给出后台按键映射，不能继续')
@@ -475,16 +560,33 @@ class WindowsBridge:
                 raise BridgeError('插件后台按键映射无效')
             return 0x6f + int(name[1:])
         codes = [key_code(keys.get(key)) for key in ('action', 'command', 'bootstrapZero', 'bootstrapOne', 'bootstrapCommit')]
-        if VK_F12 in codes or len(set(codes)) != len(codes):
+        stop_key = None
+        if require_stop:
+            roles = ('action', 'command', 'diagnostic', 'bootstrapZero',
+                     'bootstrapOne', 'bootstrapCommit', 'stop')
+            mappings = {'primary': ('F13', 'F14', 'F15', 'F16', 'F17', 'F18', 'F19'),
+                        'fallback': ('F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F5')}
+            actual = tuple(keys.get(role) for role in roles)
+            # WoW may return nil after installing bindings; its concrete map
+            # still has to match one complete, fixed set of stop-safe keys.
+            allowed = mappings.values() if keys['mode'] == 'unverified' else (mappings[keys['mode']],)
+            if actual not in allowed:
+                raise BridgeError('插件专用停止按键映射无效，未发送输入')
+            stop_key = key_code(keys['stop'])
+        all_codes = codes + ([stop_key] if stop_key is not None else [])
+        if VK_F12 in all_codes or len(set(all_codes)) != len(all_codes):
             raise BridgeError('后台按键不能重叠或占用 F12 停止键')
         self.action_key, self.command_key, self.zero_key, self.one_key, self.commit_key = codes
+        self.stop_key = stop_key
 
     def _has_live_anchor(self):
         return self._last_frame is not None and isinstance(getattr(self._reader, 'anchor', None), dict)
 
-    def _input_available(self, *, require_ah=False):
+    def _current_input_frame(self, *, require_anchor=False):
         if not self._has_live_anchor():
-            return
+            if require_anchor:
+                raise SnapshotUnavailable('专用停止输入需要当前会话锚点，未发送输入')
+            return None
         try:
             frame = self._find(require_anchor=True, cache_only=True, seconds=0.12, byte_limit=2 * 1024**2)
         except BridgeError as exc:
@@ -495,6 +597,12 @@ class WindowsBridge:
             raise BridgeError('插件会话已重载，未发送输入')
         if frame['value']['seq'] < self._last_frame['value']['seq'] or frame['published'] < self._last_frame['published']:
             raise BridgeError('输入前快照发生回退，未发送输入')
+        return frame
+
+    def _input_available(self, *, require_ah=False):
+        frame = self._current_input_frame()
+        if frame is None:
+            return
         state = frame['value']['telemetry']
         if require_ah and frame['value'].get('ah') is not True:
             raise InputBusy('拍卖行已关闭，未发送输入')
@@ -504,11 +612,17 @@ class WindowsBridge:
             raise InputBusy('等待上次命令接收器安全释放，暂不发送输入')
 
     def send_command(self, text):
+        if getattr(self, '_stop_thread', None) == threading.get_ident():
+            parts = text.split('|') if isinstance(text, str) else []
+            if (len(parts) < 3 or parts[0] != 'WAA1' or not (len(parts) == 3 and parts[2] in {'STOP', 'PAUSE', 'HOLDALL'}
+                    or len(parts) == 4 and parts[2] == 'HOLD' and parts[3] and len(parts[3]) <= 128
+                    and parts[3].isascii() and all(33 <= ord(c) <= 126 for c in parts[3]))):
+                raise InputStopped('停止通道禁止发送其他命令')
         self.last_command_submission = {"text": text, "submitted": False}
         if not isinstance(text, str) or not text.isascii() or len(text) > 8192 or any(ord(c) < 32 or ord(c) > 126 for c in text):
             raise BridgeError('后台命令必须是长度受限的 ASCII 文本')
         operation = text.split('|')[2] if len(text.split('|')) >= 3 else ''
-        self._input_available(require_ah=operation not in ('CHALLENGE', 'PAUSE', 'STOP'))
+        self._input_available(require_ah=operation not in ('CHALLENGE', 'PAUSE', 'STOP', 'HOLD', 'HOLDALL'))
         for attempt in range(2):
             nonce = uuid.uuid4().hex
             sequence = [self.command_key]
@@ -585,59 +699,111 @@ class WindowsBridge:
             raise BridgeError('命令接收器尚未确认关闭，已停止后续输入')
         self._last_frame = complete
 
-    def read_snapshot(self):
+    def _snapshot_remaining(self):
+        self._check_stop()
+        budget = self._snapshot_budget
+        remaining = budget['deadline'] - time.monotonic()
+        if remaining <= 0 or self._read_totals['bytes'] >= budget['bytes']:
+            raise SnapshotUnavailable('本次连接读取已达到时间或字节上限，未发送输入或采用旧快照')
+        return remaining
+
+    @staticmethod
+    def _newer_frame(frame, minimum):
+        return (frame['value']['session'] == minimum['value']['session']
+                and frame['value']['seq'] > minimum['value']['seq']
+                and frame['published'] > minimum['published'])
+
+    def _remember_stale_frame(self, frame):
+        markers = getattr(self, '_stale_sessions', None)
+        if markers is None:
+            self._stale_sessions = markers = {}
+        session = frame['value']['session']
+        previous = markers.pop(session, (0, 0))
+        markers[session] = (max(previous[0], frame['value']['seq']), max(previous[1], frame['published']))
+        if len(markers) > 128:
+            markers.pop(next(iter(markers)))
+
+    def _recover_frame(self, excluded=()):
+        """Observe a current anchor and its next publication under one read budget."""
+        excluded = set(excluded)
+        for _ in range(64):
+            remaining = self._snapshot_remaining()
+            if len(excluded) >= 32:
+                break
+            options = {}
+            if len(excluded) == 1:
+                options['exclude_session'] = next(iter(excluded))
+            elif excluded:
+                options['exclude_sessions'] = tuple(sorted(excluded))
+            if getattr(self, '_stale_sessions', None):
+                options['stale_sessions'] = dict(self._stale_sessions)
+            try:
+                candidate = self._find(rebind=True, discover=True, require_anchor=True,
+                                       seconds=min(0.8, remaining), byte_limit=128 * 1024**2, **options)
+                try:
+                    frame = self._wait_frame(minimum=candidate, require_anchor=True,
+                                             timeout=min(2.4, self._snapshot_remaining()))
+                except BridgeTimeout:
+                    # Keep all frozen sessions only for this bounded request;
+                    # alternating old heap anchors must not hide a live third one.
+                    excluded.add(candidate['value']['session'])
+                    self._remember_stale_frame(candidate)
+                else:
+                    if not self._newer_frame(frame, candidate):
+                        raise SnapshotUnavailable('恢复快照未连续前进，未采用旧快照')
+                    return frame
+            except BridgeError as exc:
+                if not isinstance(exc, (SnapshotUnavailable, BridgeTimeout)) and not isinstance(exc.__cause__, MemoryBridgeError):
+                    raise
+            self.delay(min(0.05, self._snapshot_remaining()))
+        raise SnapshotUnavailable('本次连接未取得连续新快照，未发送输入或采用旧快照；可再次查价')
+
+    def _read_snapshot(self, *, recover):
         start = time.monotonic()
         self._read_totals = {'bytes': 0, 'regions': 0, 'cached': True, 'anchor': False}
-        challenge = uuid.uuid4().hex
+        self._snapshot_budget = {'deadline': start + DISCOVERY_SECONDS, 'bytes': DISCOVERY_BYTES}
         try:
-            if self._has_live_anchor():
+            self._snapshot_remaining()
+            if not recover and self._has_live_anchor() and not getattr(self, '_stale_sessions', None):
                 try:
                     frame = self._wait_frame(minimum=self._last_frame, require_anchor=True, timeout=2.4)
                 except BridgeTimeout:
-                    raise SnapshotUnavailable('静默读取暂未得到新快照，未使用旧数据或发送输入') from None
-                self._last_frame = frame
+                    self._remember_stale_frame(self._last_frame)
+                    frame = self._recover_frame((self._last_frame['value']['session'],))
+                except SnapshotUnavailable:
+                    frame = self._recover_frame()
             else:
-                self.send_command('WAA1|' + uuid.uuid4().hex + '|CHALLENGE|' + challenge)
+                frame = self._recover_frame()
+            previous = self._last_frame
+            if (previous is not None and frame['value']['session'] == previous['value']['session']
+                    and not self._newer_frame(frame, previous)):
+                raise SnapshotUnavailable('当前会话快照未前进，未采用旧快照')
+            self._snapshot_remaining()
+            self._update_keys(frame['value'])
+            self._last_frame = frame
+            self._stale_sessions = {}
+            return frame['text']
         finally:
             self.last_read_stats = {**self._read_totals, 'seconds': round(time.monotonic() - start, 3)}
             self._read_totals = None
-        frame = self._last_frame
-        value = frame['value']
-        self._update_keys(value)
-        return frame['text']
+            self._snapshot_budget = None
+
+    def read_snapshot(self):
+        """Passively connect or recover within this request, without sending keys."""
+        return self._read_snapshot(recover=False)
 
     def recover_snapshot(self):
-        """Discover a live publication after reload without any bootstrap/input.
-
-        Rebinding requires an anchor read followed by a strictly newer frame of
-        that same session. An old heap copy cannot authorize recovery.
-        """
-        start = time.monotonic()
-        self._read_totals = {'bytes': 0, 'regions': 0, 'cached': True, 'anchor': False}
-        try:
-            candidate = self._find(rebind=True, discover=True, require_anchor=True,
-                                   seconds=0.8, byte_limit=128 * 1024**2)
-            try:
-                frame = self._wait_frame(minimum=candidate, require_anchor=True, timeout=2.4)
-            except BridgeTimeout:
-                candidate = self._find(rebind=True, exclude_session=candidate['value']['session'],
-                                       discover=True, require_anchor=True, seconds=0.8, byte_limit=128 * 1024**2)
-                frame = self._wait_frame(minimum=candidate, require_anchor=True, timeout=2.4)
-            self._last_frame = frame
-            self._update_keys(frame['value'])
-            return frame['text']
-        except BridgeError as exc:
-            if isinstance(exc, BridgeTimeout) or isinstance(exc.__cause__, MemoryBridgeError):
-                raise SnapshotUnavailable('等待插件重新发布当前锚点，未发送输入或采用旧快照') from None
-            raise
-        finally:
-            self.last_read_stats = {**self._read_totals, 'seconds': round(time.monotonic() - start, 3)}
-            self._read_totals = None
+        """Explicit passive rebinding still requires two advancing same-session frames."""
+        return self._read_snapshot(recover=True)
 
     def action(self):
+        if getattr(self, '_stop_thread', None) == threading.get_ident():
+            raise InputStopped('停止通道禁止交易输入')
         self._input_available(require_ah=True)
         self._tap(self.action_key)
 
     def jump(self):
+        if getattr(self, '_stop_thread', None) == threading.get_ident():
+            raise InputStopped('停止通道禁止移动输入')
         self._input_available(require_ah=True)
         self._tap(VK_SPACE)

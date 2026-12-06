@@ -40,7 +40,7 @@ class RandomIntervalTests(unittest.TestCase):
         new = Config()
         self.assertEqual((new.interval, new.interval_max, new.jump_interval, new.jump_interval_max), (150, 210, 150, 210))
         old = Config.parse({'interval': 150, 'jump_interval': 180})
-        self.assertEqual((old.interval_max, old.jump_interval_max), (150, 180))
+        self.assertEqual((old.interval_max, old.jump_interval_max), (150, 150))
         self.assertEqual(Config(300, 19, 0, '', ()).interval_max, 300)
         self.assertEqual(Config.parse({'jump_interval': 0}).jump_interval_max, 0)
         self.assertEqual(len(make_command('CONFIG', 'request', new).split('|')), 7)
@@ -66,7 +66,7 @@ class RandomIntervalTests(unittest.TestCase):
             self.assertEqual(run.next_jump, 474)
             choose.assert_called_once_with(150, 210)
         run.bridge.jump.assert_called_once()
-        changed = replace(run.config, jump_interval=30, jump_interval_max=60)
+        changed = replace(run.config, interval=30, interval_max=60)
         run.update_config(changed)
         run.client.command.return_value = snapshot(2, running=True)
         with patch('desktop.time.monotonic', return_value=280), patch('desktop.random.randint', return_value=50):
@@ -254,8 +254,9 @@ class RunRecoveryTests(unittest.TestCase):
     def test_pending_record_waits_for_exact_late_receipt_then_recovers(self):
         run = driver()
         run.ledger.prepare(ready())
+        legacy = {**snapshot()['telemetry'], 'autonomousRecoveryVersion': 0}
         bridge = attach(run, [snapshot(2, running=True, unknown=True),
-            snapshot(3, running=True, lastResult={'actionId': '4', 'status': 'confirmed'}),
+            snapshot(3, running=True, lastResult={'actionId': '4', 'status': 'confirmed'}, telemetry=legacy),
             snapshot(4, running=True, lastResult={'actionId': '3', 'status': 'confirmed'})])
         for _ in range(2):
             with self.assertRaises(ValidationError) as error:

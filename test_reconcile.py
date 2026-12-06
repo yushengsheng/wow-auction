@@ -257,11 +257,11 @@ class ReconciliationEntryPointTests(unittest.TestCase):
         driver.shutdown, driver.failed, driver.interrupted = threading.Event(), threading.Event(), threading.Event()
         driver.emergency, driver.bridge, driver.client = Mock(), Mock(), Mock()
         driver.ledger, driver._ensure_bridge, driver.journal, driver.notify = ledger(), Mock(), Mock(), Mock()
-        driver.client.recheck_sell.return_value = confirmed()
+        driver.client.recheck_pending.return_value = confirmed()
         driver.client.snapshot.return_value = snapshot()
         result = driver._job("request", "RECHECK", None, 7, True)
         self.assertEqual(result["reconciledSell"], receipt())
-        driver.client.recheck_sell.assert_called_once_with()
+        driver.client.recheck_pending.assert_called_once_with()
         driver.client.command.assert_not_called()
         driver.bridge.action.assert_not_called()
         driver.emergency.begin_request.assert_called_once_with(7, True)
@@ -269,13 +269,13 @@ class ReconciliationEntryPointTests(unittest.TestCase):
 
     def test_cli_recheck_calls_full_recovery_method(self):
         client, bridge = Mock(), Mock()
-        client.recheck_sell.return_value = confirmed()
+        client.recheck_pending.return_value = confirmed()
         with patch("desktop.load_config", return_value=Config(game_exe="C:/fixture/Wow.exe")), \
              patch("desktop.ControllerLock"), patch("desktop.Ledger", return_value=ledger()), \
              patch("desktop.Journal"), patch("desktop.WindowsBridge", return_value=bridge), \
              patch("desktop.ProtocolClient", return_value=client), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(["--command", "RECHECK"]), 0)
-        client.recheck_sell.assert_called_once_with()
+        client.recheck_pending.assert_called_once_with()
         client.command.assert_not_called()
         bridge.action.assert_not_called()
 
@@ -298,7 +298,7 @@ class PauseRecheckQueueTests(unittest.TestCase):
         driver.jobs_lock = threading.Lock()
         driver.notices, driver.request_results = queue.Queue(), queue.Queue()
         driver.bridge, driver.client = Mock(spec=["assert_ready", "wait_ready", "action", "jump", "delay"]), Mock()
-        driver.client.recheck_sell.return_value = confirmed()
+        driver.client.recheck_pending.return_value = confirmed()
         driver.client.snapshot.return_value = snapshot()
         driver._ensure_bridge, driver.journal, driver.notify = Mock(), Mock(), Mock()
         driver.ledger = ledger()
@@ -334,7 +334,7 @@ class PauseRecheckQueueTests(unittest.TestCase):
         new = driver.submit("RECHECK")
         driver._run_loop()
         self.assertEqual(self.results(driver), {old: False, new: True})
-        driver.client.recheck_sell.assert_called_once_with()
+        driver.client.recheck_pending.assert_called_once_with()
         driver.client.command.assert_not_called()
         self.assertFalse(driver.failed.is_set())
         self.assertFalse(driver.active)
@@ -351,7 +351,7 @@ class PauseRecheckQueueTests(unittest.TestCase):
             driver.stop.set()
         driver._run_loop()
         self.assertEqual(self.results(driver), {old: False, new: False})
-        driver.client.recheck_sell.assert_not_called()
+        driver.client.recheck_pending.assert_not_called()
         self.assertTrue(driver.stop.is_set())
         self.assertTrue(driver.emergency.latched.is_set())
 
@@ -369,7 +369,7 @@ class PauseRecheckQueueTests(unittest.TestCase):
         driver._cancel_queued = cancel_then_pause
         driver._run_loop()
         self.assertEqual(self.results(driver), {superseded: False, latest[0]: True})
-        driver.client.recheck_sell.assert_called_once_with()
+        driver.client.recheck_pending.assert_called_once_with()
         self.assertFalse(driver.failed.is_set())
         self.assertEqual(driver.jobs.unfinished_tasks, 0)
 
@@ -398,10 +398,10 @@ class PauseRecheckQueueTests(unittest.TestCase):
                 newest.append(driver.submit("RECHECK"))
                 raise InputStopped("old request interrupted")
             return confirmed()
-        driver.client.recheck_sell.side_effect = interrupted_recheck
+        driver.client.recheck_pending.side_effect = interrupted_recheck
         driver._run_loop()
         self.assertEqual(self.results(driver), {old: False, newest[0]: True})
-        self.assertEqual(driver.client.recheck_sell.call_count, 2)
+        self.assertEqual(driver.client.recheck_pending.call_count, 2)
         self.assertFalse(driver.failed.is_set())
         driver.client.command.assert_not_called()
         driver.bridge.action.assert_not_called()
@@ -427,17 +427,17 @@ class PauseRecheckQueueTests(unittest.TestCase):
         driver._run_loop()
         self.assertTrue(newest)
         self.assertEqual(self.results(driver), {newest[0]: True})
-        driver.client.recheck_sell.assert_called_once_with()
+        driver.client.recheck_pending.assert_called_once_with()
         self.assertFalse(driver.failed.is_set())
 
     def test_same_generation_input_failure_still_cancels_everything(self):
         driver = self.driver()
         first, second = driver.submit("RECHECK"), driver.submit("RECHECK")
-        driver.client.recheck_sell.side_effect = InputStopped("same-generation failure")
+        driver.client.recheck_pending.side_effect = InputStopped("same-generation failure")
         driver._run_loop()
         self.assertEqual(self.results(driver), {first: False, second: False})
         self.assertTrue(driver.failed.is_set())
-        driver.client.recheck_sell.assert_called_once_with()
+        driver.client.recheck_pending.assert_called_once_with()
 
     def test_start_sets_authoritative_generation_which_pause_does_not_replace(self):
         driver = self.driver()
@@ -471,7 +471,7 @@ class PauseRecheckQueueTests(unittest.TestCase):
         driver.bridge.assert_ready.side_effect = InputStopped("poll stopped after active check")
         driver._run_loop()
         self.assertEqual(self.results(driver), {newest[0]: True})
-        driver.client.recheck_sell.assert_called_once_with()
+        driver.client.recheck_pending.assert_called_once_with()
         self.assertEqual(driver.active_generation, 0)
         self.assertFalse(driver.failed.is_set())
         self.assertEqual(driver.jobs.unfinished_tasks, 0)
@@ -479,11 +479,11 @@ class PauseRecheckQueueTests(unittest.TestCase):
     def test_real_failure_and_shutdown_cleanup_still_cancel_all(self):
         driver = self.driver()
         first, second = driver.submit("RECHECK"), driver.submit("RECHECK")
-        driver.client.recheck_sell.side_effect = ValidationError("actual failure")
+        driver.client.recheck_pending.side_effect = ValidationError("actual failure")
         driver._run_loop()
         self.assertEqual(self.results(driver), {first: False, second: False})
         self.assertTrue(driver.failed.is_set())
-        driver.client.recheck_sell.assert_called_once_with()
+        driver.client.recheck_pending.assert_called_once_with()
         driver = self.driver()
         request = driver.submit("RECHECK")
         driver.shutdown.set()

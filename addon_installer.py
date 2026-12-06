@@ -46,6 +46,7 @@ class InstallResult:
     enabled_files: int
     first_login: bool
     message: str
+    activation_deferred: bool = False
 
 
 def _no_links(path: Path) -> None:
@@ -184,6 +185,7 @@ def _process_paths(names: set[str], *, strict: bool = False) -> list[Path]:
     try:
         entry = ProcessEntry()
         entry.dwSize = ctypes.sizeof(entry)
+        ctypes.set_last_error(0)
         more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
         if not more and strict and ctypes.get_last_error() != 18:
             raise InstallerError("无法枚举游戏进程，请稍后重试。")
@@ -200,7 +202,10 @@ def _process_paths(names: set[str], *, strict: bool = False) -> list[Path]:
                 finally:
                     if process:
                         kernel.CloseHandle(process)
+            ctypes.set_last_error(0)
             more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+            if not more and strict and ctypes.get_last_error() != 18:
+                raise InstallerError("无法完整枚举游戏进程，请稍后重试。")
     finally:
         kernel.CloseHandle(snapshot)
     return paths
@@ -394,7 +399,19 @@ def install_addon(client: ClientInstall | str | Path, *, source_dir: str | Path 
                   backup_root: str | Path | None = None) -> InstallResult:
     """Revalidate client, preserve backups, and roll back addon/settings on any failure."""
     verified = inspect_client(client.executable if isinstance(client, ClientInstall) else client)
-    _ensure_game_closed(verified)
+    activation_deferred = False
+    try:
+        _ensure_game_closed(verified)
+    except (InstallerError, OSError):
+        activation_deferred = True
+
+    def check_activation_safe():
+        if not activation_deferred:
+            try:
+                _ensure_game_closed(verified)
+            except (InstallerError, OSError):
+                raise InstallerError("安装期间无法继续确认游戏已关闭，已停止并回滚。请重新安装；游戏运行时将只安装插件文件。") from None
+
     source = Path(source_dir) if source_dir is not None else Path(__file__).resolve().parent / "addon" / ADDON_NAME
     target = verified.root / "Interface" / "AddOns" / ADDON_NAME
     backup_base = Path(backup_root) if backup_root is not None else verified.root / ".WoWAuctionAssist-backups"
@@ -420,7 +437,7 @@ def install_addon(client: ClientInstall | str | Path, *, source_dir: str | Path 
         resolved_backup = backup_base.resolve()
         if resolved_backup == target.resolve() or target.resolve() in resolved_backup.parents or resolved_backup == source.resolve() or source.resolve() in resolved_backup.parents:
             raise InstallerError("备份目录不能放在插件资源或已安装插件目录内。")
-        settings = _settings_targets(verified.root)
+        settings = [] if activation_deferred else _settings_targets(verified.root)
         for setting in settings:
             before = _read_limited(setting) if setting.exists() else None
             after = _enable_bytes(before or b"")
@@ -429,8 +446,8 @@ def install_addon(client: ClientInstall | str | Path, *, source_dir: str | Path 
         old_hashes = _tree_digest(target) if target.exists() else None
         try:
             with lock.open("x", encoding="ascii") as stream:
+                locked = True
                 stream.write(str(os.getpid()))
-            locked = True
         except FileExistsError as exc:
             raise InstallerError("另一个安装操作正在进行，或上次异常中断留下了安装锁；请先检查备份和安装状态。") from exc
         backup = backup_base / (datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8])
@@ -451,7 +468,7 @@ def install_addon(client: ClientInstall | str | Path, *, source_dir: str | Path 
         shutil.copytree(source, stage)
         if _tree_digest(stage) != source_hashes:
             raise InstallerError("插件暂存回读不一致，未替换插件。")
-        _ensure_game_closed(verified)
+        check_activation_safe()
         _no_links(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         if (_tree_digest(target) if target.exists() else None) != old_hashes:
@@ -462,7 +479,7 @@ def install_addon(client: ClientInstall | str | Path, *, source_dir: str | Path 
         os.replace(stage, target)
         replaced = True
         for setting, (before, after) in original_settings.items():
-            _ensure_game_closed(verified)
+            check_activation_safe()
             if (_read_limited(setting) if setting.exists() else None) != before:
                 raise InstallerError("安装期间插件启用设置发生变化，已停止并回滚。")
             changed_settings.append(setting)
@@ -471,7 +488,7 @@ def install_addon(client: ClientInstall | str | Path, *, source_dir: str | Path 
                 raise InstallerError("插件启用设置回读不一致，已停止并回滚。")
         if _tree_digest(target) != source_hashes:
             raise InstallerError("已安装插件回读不一致，已停止并回滚。")
-        _ensure_game_closed(verified)
+        check_activation_safe()
         # Transaction is complete. A failure to remove the redundant old copy must
         # never roll back the verified new addon from a partially removed directory.
         if moved_old:
@@ -480,23 +497,30 @@ def install_addon(client: ClientInstall | str | Path, *, source_dir: str | Path 
                 shutil.rmtree(old)
             except (OSError, InstallerError):
                 cleanup_warning = True
-        first_login = not settings
+        first_login = not activation_deferred and not settings
         count = len(settings)
-        message = ("插件已安装。尚无账号配置；首次登录时请在角色选择界面的“插件”中确认勾选“和平”。"
-                   if first_login else "插件已安装并已写入启用设置；下次进入角色选择界面可确认“和平”已勾选。")
+        upgrade_note = "旧版和平已自动备份并覆盖升级，原有设置和交易记录保留。" if old_hashes is not None else ""
+        if activation_deferred:
+            message = "插件文件已安装。" + upgrade_note + "已启用和平的，输入 /reload 重载界面即可加载新版；尚未启用的，请先在游戏插件列表勾选。若首次安装的新插件目录未被识别，请重启游戏。尚未修改正在使用的启用设置。"
+        else:
+            message = ("插件已安装。尚无账号配置；首次登录时请在角色选择界面的“插件”中确认勾选“和平”。"
+                       if first_login else "插件已安装并已写入启用设置；下次进入角色选择界面可确认“和平”已勾选。")
+            message += upgrade_note
         if cleanup_warning:
             message += " 多余的旧插件暂存副本未能清理，完整备份已保留，不影响本次安装。"
-        return InstallResult(target, backup, count, first_login, message)
+        return InstallResult(target, backup, count, first_login, message, activation_deferred)
     except Exception as exc:
         rollback_errors = []
         for setting in reversed(changed_settings):
             try:
                 before = original_settings[setting][0]
-                if before is None:
-                    _no_links(setting)
-                    setting.unlink(missing_ok=True)
-                else:
-                    _atomic_write(setting, before)
+                current = _read_limited(setting) if setting.exists() else None
+                if current != before:
+                    if before is None:
+                        _no_links(setting)
+                        setting.unlink(missing_ok=True)
+                    else:
+                        _atomic_write(setting, before)
                 if (_read_limited(setting) if setting.exists() else None) != before:
                     raise InstallerError("设置回滚校验失败")
             except (OSError, InstallerError):

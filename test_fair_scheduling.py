@@ -32,7 +32,7 @@ local function multi(rules, ownRows)
     beginRun()
     owned(ownRows or {})
     assert(refreshOwnedCache())
-    bagItems = function() return 200, {}, 200 end
+    stock(200)
     updateBags()
     AH.MakeItemKey = function(id) return {itemID=id} end
     AH.SendSearchQuery = function() end
@@ -296,7 +296,7 @@ for _=1,5 do assert(refreshOwnedCache()); assert(not soldOutReady(3371)) end
 ''')
 
     def test_restock_still_requires_fresh_matching_views_floor_and_inventory(self):
-        for change in ["it.at=980", "S.ownedAt=980", "S.ownedComplete=false", "it.complete=false", "r.sellMode='floor'; r.sellMin=60", "bagItems=function() return 0,nil,0 end", "r.maxListed=0", "fresh(3371,{row(58,1,1,{'player'},1)})"]:
+        for change in ["it.at=980", "S.ownedAt=980", "S.ownedComplete=false", "it.complete=false", "r.sellMode='floor'; r.sellMin=60", "stock(0)", "r.maxListed=0", "fresh(3371,{row(58,1,1,{'player'},1)})"]:
             self.check_lua("local _,r=selloutStart(); local it=emptyAfter({soldRow(7,59,5)},58); " + change + r'''
 planAction(); assert(not S.pending and soldOutReady(3371))
 ''')

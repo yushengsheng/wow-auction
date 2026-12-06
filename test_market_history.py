@@ -5,10 +5,28 @@ import os
 from pathlib import Path
 import threading
 import unittest
+
 from unittest.mock import patch
 import uuid
 
-from market_history import HistoryStore, load_events, load_history
+from market_history import HistoryStore, load_events, load_history, query_identity
+
+
+class QueryIdentityTests(unittest.TestCase):
+    def test_only_completed_queries_advance_identity(self):
+        self.assertEqual(query_identity({"scan": 99}, {"scanSeq": 2, "at": 10}), ("seq", 2))
+        self.assertIsNone(query_identity({"scan": 99}, {"scanSeq": 2, "at": 0, "price": 10}))
+        self.assertEqual(query_identity({}, {"at": 10}), ("at", 10))
+        self.assertEqual(query_identity({"scan": 99}, {}), ("scan", 99))
+        for item in ({"at": 0}, {"scanSeq": 0}, {"at": None}, {"scanSeq": False}):
+            with self.subTest(item=item):
+                self.assertIsNone(query_identity({"scan": 99}, item))
+
+    def test_price_bag_and_other_item_queries_do_not_change_identity(self):
+        item = {"id": 3371, "scanSeq": 2, "at": 10, "price": 5, "bag": 1}
+        identity = query_identity({"scan": 10}, item)
+        self.assertEqual(identity, query_identity({"scan": 999}, {**item, "price": 20, "bag": 0}))
+        self.assertNotEqual(identity, query_identity({"scan": 10}, {**item, "scanSeq": 3, "at": 11}))
 
 
 def market(at, seq=1, **changes):
@@ -324,6 +342,115 @@ class MarketHistoryTests(unittest.TestCase):
     def test_exact_file_size_limit_is_not_a_false_truncation(self):
         self.store.snapshot(snapshot(market(self.start)))
         self.assertFalse(self.read(max_scan_bytes=self.path().stat().st_size)["truncated"])
+
+    def test_newest_caps_latest_appends_without_changing_default(self):
+        for seq in range(1, 5):
+            self.store.snapshot(snapshot(market(self.start, seq, price=seq * 1000)))
+        first = self.read(max_points=2)
+        newest = self.read(max_points=2, newest=True)
+        self.assertEqual([p["price"] for p in first["points"]], [1000, 2000])
+        self.assertEqual([p["price"] for p in newest["points"]], [3000, 4000])
+        self.assertEqual(newest["issues"], ["point_limit"])
+
+    def test_newest_deduplicates_latest_copy_before_cap_and_preserves_sessions(self):
+        self.store.snapshot(snapshot(market(self.start, 1, price=1000)))
+        self.store.snapshot(snapshot(market(self.start, 2, price=2000)))
+        replay = HistoryStore(self.directory, clock=lambda: self.start)
+        replay.snapshot(snapshot(market(self.start, 1, price=3000)))
+        replay.snapshot(snapshot(market(self.start, 1, price=4000), session="other"))
+        result = self.read(newest=True, max_points=3)
+        self.assertFalse(result["truncated"])
+        self.assertEqual([p["price"] for p in result["points"]], [2000, 3000, 4000])
+
+    def test_newest_same_second_queries_preserve_candle_open_and_close(self):
+        from app_ui import build_candles
+        self.store.snapshot(snapshot(market(self.start, 1, price=1000)))
+        self.store.snapshot(snapshot(market(self.start, 2, price=2000)))
+        for newest in (False, True):
+            result = self.read(newest=newest)
+            candles = build_candles(result["points"], self.start - 5, self.start + 100, 60)
+            self.assertEqual(len(candles), 1)
+            self.assertEqual((candles[0]["open"], candles[0]["close"]), (1000, 2000))
+
+    def test_newest_sorts_timestamps_without_assuming_append_time_order(self):
+        for seq, at in enumerate((self.start + 1, self.start, self.start - 1), 1):
+            self.store.snapshot(snapshot(market(at, seq)))
+        result = self.read(newest=True)
+        self.assertEqual([p["at"] for p in result["points"]], [self.start - 1, self.start, self.start + 1])
+
+    def test_newest_skips_partial_and_bad_utf8_tail_without_losing_valid_points(self):
+        self.store.snapshot(snapshot(market(self.start)))
+        with self.path().open("ab") as handle:
+            handle.write(b'\xff\n{broken}\n{"unfinished":')
+        before = self.path().read_bytes()
+        result = self.read(newest=True)
+        self.assertEqual(len(result["points"]), 1)
+        self.assertIn("malformed_line", result["issues"])
+        self.assertIn("partial_line", result["issues"])
+        self.assertEqual(self.path().read_bytes(), before)
+
+    def test_newest_reassembles_multiblock_lines_and_exact_byte_limit(self):
+        row = {**market(self.start), "schema": 2, "itemId": 3371, "padding": "界" * 30000}
+        encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+        self.path().write_bytes(encoded * 2)
+        result = self.read(newest=True, max_scan_bytes=len(encoded) * 2)
+        self.assertEqual(len(result["points"]), 2)
+        self.assertEqual(result["scanned_bytes"], len(encoded) * 2)
+        self.assertFalse(result["truncated"])
+
+    def test_newest_byte_limit_never_interprets_cut_prefix_as_complete_record(self):
+        row = {**market(self.start), "schema": 2, "itemId": 3371}
+        encoded = (json.dumps(row) + "\n").encode()
+        self.path().write_bytes(encoded * 3)
+        result = self.read(newest=True, max_scan_bytes=len(encoded) + 10)
+        self.assertEqual(len(result["points"]), 1)
+        self.assertEqual(result["issues"], ["byte_limit"])
+        self.assertEqual(result["scanned_bytes"], len(encoded) + 10)
+
+    def test_newest_oversized_line_is_bounded_and_keeps_already_read_newer_rows(self):
+        self.store.snapshot(snapshot(market(self.start)))
+        encoded = self.path().read_bytes()
+        self.path().write_bytes(b"x" * (300 * 1024) + b"\n" + encoded)
+        result = self.read(newest=True)
+        self.assertEqual(len(result["points"]), 1)
+        self.assertIn("line_limit", result["issues"])
+        self.assertLessEqual(result["scanned_bytes"], 320 * 1024)
+
+    def test_newest_record_and_file_limits_prioritize_latest_segments_across_midnight(self):
+        store = HistoryStore(self.directory, max_file_bytes=1, clock=lambda: self.start)
+        for seq in range(1, 6):
+            store.snapshot(snapshot(market(self.start + seq, seq)))
+        result = self.read(newest=True, max_files=2)
+        self.assertEqual([p["scanSeq"] for p in result["points"]], [4, 5])
+        self.assertEqual(result["issues"], ["file_limit"])
+        with patch("market_history.MAX_SCAN_RECORDS", 3):
+            result = self.read(newest=True)
+        self.assertEqual([p["scanSeq"] for p in result["points"]], [3, 4, 5])
+        self.assertEqual(result["scanned"], 3)
+        self.assertIn("record_limit", result["issues"])
+
+    def test_newest_read_error_preserves_other_segments_and_legacy_remains_untrusted(self):
+        store = HistoryStore(self.directory, max_file_bytes=1, clock=lambda: self.start)
+        store.snapshot(snapshot(market(self.start, 1)))
+        store.snapshot(snapshot(market(self.start, 2)))
+        original_open = Path.open
+
+        def broken_latest(path, *args, **kwargs):
+            if path.name == "market.0001.jsonl":
+                raise OSError("synthetic read failure")
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", broken_latest):
+            result = self.read(newest=True)
+        self.assertEqual(len(result["points"]), 1)
+        self.assertIn("read_error", result["issues"])
+        self.path().write_text(json.dumps({"at": self.start, "id": 3371, "price": 10}) + "\n", encoding="utf-8")
+        result = self.read(newest=True)
+        self.assertTrue(any(point["price"] is None for point in result["points"]))
+
+    def test_newest_order_requires_boolean(self):
+        with self.assertRaises(ValueError):
+            self.read(newest=1)
 
     def test_concurrent_snapshot_calls_deduplicate(self):
         counts = []

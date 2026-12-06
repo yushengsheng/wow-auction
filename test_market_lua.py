@@ -26,7 +26,8 @@ DB = {config = {budget = 100000, interval = 180, rules = {}}, counts = {}, spent
 S.ah, S.running, S.generation = true, true, 1
 local function rule(overrides)
     local value = migrateRule({itemId = 3371, buyMax = 0, buyBatch = 1, buyCap = 100,
-        sellMin = 100, sellFallback = 200, sellBatch = 1, maxListed = 20, sellMode = "market", buyEnabled = true, sellEnabled = true})
+        sellMin = 100, sellFallback = 200, sellBatch = 1, maxListed = 20, sellMode = "market", buyEnabled = true, sellEnabled = true,
+        sellDuration = 2}) -- Existing trade fixtures retain their original API-duration-1 baseline.
     for key, val in pairs(overrides or {}) do value[key] = val end
     return value
 end
@@ -46,10 +47,21 @@ local function market(rows, r)
     return it, r
 end
 local function owned(rows)
-    C_Container = {GetContainerNumSlots = function() return 0 end}
+    C_Container = C_Container or {GetContainerNumSlots = function() return 0 end}
     AH.HasFullOwnedAuctionResults = function() return true end
     AH.GetNumOwnedAuctions = function() return #rows end
     AH.GetOwnedAuctionInfo = function(index) return rows[index] end
+end
+local function stock(quantity)
+    C_Container = {
+        GetContainerNumSlots=function(bag) return bag == 0 and #DB.config.rules or 0 end,
+        GetContainerItemInfo=function(_, slot)
+            local r = DB.config.rules[slot]
+            return r and {itemID=r.itemId, stackCount=quantity, isLocked=false, isBound=false}
+        end
+    }
+    ItemLocation = {CreateFromBagAndSlot=function(_, bag, slot) return {bag=bag, slot=slot} end}
+    AH.IsSellItemValid = function() return true end
 end
 local function ownRow(id, price, quantity, itemId)
     return {auctionID=id, itemKey={itemID=itemId or 3371}, quantity=quantity, buyoutAmount=price, status=0}
@@ -78,7 +90,7 @@ local function strategyFixture(rows, ownRows, overrides)
     DB.config.rules = {r}
     owned(ownRows)
     assert(refreshOwnedCache())
-    bagItems = function() return 200, {}, 200 end
+    stock(200)
     local it = market(rows, r)
     updateBags()
     return it, r
@@ -260,7 +272,7 @@ local it = strategyFixture({row(10, 1, 1, {"player"}, 1)}, {ownRow(1, 10, 1)}, {
 planAction()
 assert(S.pending and it.strategyState == "disabled")
 it = strategyFixture({row(10, 101, 1), row(10, 1, 1, {"player"}, 1)}, {ownRow(1, 10, 1)})
-bagItems = function() return 0, nil, 0 end
+stock(0)
 planAction()
 assert(not S.pending and it.strategyState == "limit")
 ''')
@@ -298,7 +310,7 @@ assert(DB.spent == 0 and DB.buyCount == 0 and counter(3371).bought == 0)
         self.check_lua('''
 local now = 1000
 GetServerTime = function() return now end
-bagItems = function() return 200, {}, 200 end
+stock(200)
 S.ownedAt, S.ownedComplete, S.strategyRefreshes = now, true, {}
 S.scanGeneration = S.generation
 for id=3371,3373 do
@@ -384,14 +396,15 @@ setAuctionHouseVisible(true)
 assert(S.running and S.send.kind == "owned")
 ''')
 
-    def test_auction_close_during_transaction_stops_and_never_auto_resumes(self):
-        self.check_lua('''
-DB.transaction = {kind="sell", itemId=3371, qty=1, price=10}
+    def test_auction_close_during_buy_or_cancel_archives_and_can_resume(self):
+        for kind in ("buy", "cancel"):
+            self.check_lua('''
+DB.transaction = {kind="KIND", itemId=3371, qty=1, price=10}
 setAuctionHouseVisible(false)
-assert(not S.running and DB.unknown and S.phase == "error" and DB.transaction)
+assert(S.running and not DB.unknown and not DB.transaction and #DB.failureArchive==1)
 setAuctionHouseVisible(true)
-assert(not S.running and not S.send and DB.transaction and DB.unknown)
-''')
+assert(S.running and not DB.transaction and not DB.unknown)
+'''.replace("KIND", kind))
 
     def test_auction_close_before_arm_acknowledges_exact_cancelled_action(self):
         self.check_lua('''
@@ -434,6 +447,7 @@ assert(S.ack == "latearm" and S.lastResult.actionId == id and S.lastResult.statu
         self.check_lua('''
 for _, change in ipairs({"reopen", "pause", "fail", "newpending", "config"}) do
     S.pending, S.op, S.send, S.scanActive, S.ah, S.running = nil, nil, nil, false, true, true
+    S.fatalError,S.automationStopped=nil,false
     local id = closeBeforeArm()
     if change == "reopen" then
         setAuctionHouseVisible(true)
@@ -455,7 +469,7 @@ for _, change in ipairs({"reopen", "pause", "fail", "newpending", "config"}) do
         requestItemNames = function() end
         command("WAA1|config|CONFIG|180|1000|", false, true)
     end
-    assert(not S.closedActionId and not S.pending and not S.op and not S.send and S.running and not S.ah)
+    assert(not S.closedActionId and not S.pending and not S.op and not S.send and S.running==(change~="fail") and not S.ah)
     local previousAck = S.ack
     S.lastResult = {actionId="0", status="confirmed"}
     lateArm(id)
@@ -735,7 +749,7 @@ for index=1,25 do rows[#rows+1] = row(index, 100, 3, {"SecretSellerA", "SecretSe
 local it, r = market(rows)
 DB.config.rules = {r}
 local value = snapshot()
-assert(value.telemetry.rulesVersion == 4 and value.telemetry.uiVersion == "0.6.0" and value.telemetry.hotConfigVersion == 1)
+assert(value.telemetry.rulesVersion == 4 and value.telemetry.uiVersion == UI_VERSION and value.telemetry.hotConfigVersion == 1)
 assert(value.version == "0.1.0")
 assert(#value.items[1].priceLevels == 20 and value.items[1].priceLevelsTruncated)
 assert(not value.items[1].queueRankKnown and value.items[1].queuePosition == "unknown")
@@ -885,7 +899,7 @@ owned({ownRow(99, 20, 1)})
 refreshOwnedCache()
 local it = market({row(10, 100, 4), row(20, 1, 1, {"player"}, 1)}, r)
 it.at, it.scanSeq = 1000, 1
-bagItems = function() return 10, {}, 10 end
+stock(10)
 setPending({kind="sell", itemId=3371, qty=1, price=10, generation=1})
 S.armed, S.armedUntil, S.armedSession = S.pending.actionId, 105, S.session
 executeAction()
@@ -927,7 +941,7 @@ assert(clock.queries == 2 and clock.posts == 0 and tx.baseline["99"] == 20)
 assert(DB.spent == 107 and DB.buyCount == 7 and S.lastPost.safe)
 ''')
 
-    def test_three_stale_owned_lists_keep_original_transaction_and_budget(self):
+    def test_three_stale_owned_lists_archive_after_full_window_without_resetting_budget(self):
         self.check_lua('''
 local clock, tx = verificationClock(), pendingSell()
 owned({ownRow(99, 43, 20, 3372)})
@@ -937,7 +951,10 @@ for attempt=1,3 do
     tick()
     onEvent("OWNED_AUCTIONS_UPDATED")
 end
-assert(DB.transaction == tx and DB.unknown and not S.running and not S.verify)
+assert(DB.transaction == tx and not DB.unknown and S.verify and not S.verify.nextAttempt)
+clock.now = 108
+tick()
+assert(not DB.transaction and not DB.unknown and S.running and not S.verify and DB.unconfirmedSell.transaction == tx)
 assert(clock.queries == 3 and clock.posts == 0 and DB.spent == 107 and DB.buyCount == 7)
 clock.now = 120
 tick()
@@ -953,7 +970,8 @@ tick()
 assert(clock.queries == 1)
 clock.now = 108
 tick()
-assert(DB.transaction == tx and DB.unknown and not S.verify and not S.op and not S.send)
+assert(not DB.transaction and not DB.unknown and not S.verify and not S.op and not S.send)
+assert(S.running and DB.unconfirmedSell.transaction == tx)
 assert(clock.posts == 0 and DB.spent == 107 and DB.buyCount == 7)
 ''')
 
@@ -966,7 +984,8 @@ beginSellVerification()
 tick()
 clock.now = 108
 tick()
-assert(clock.queries == 0 and clock.posts == 0 and DB.transaction == tx and DB.unknown)
+assert(clock.queries == 0 and clock.posts == 0 and not DB.transaction and not DB.unknown)
+assert(S.running and DB.unconfirmedSell.transaction == tx)
 ''')
 
     def test_sell_evidence_requires_price_quantity_and_created_id(self):
@@ -1057,14 +1076,17 @@ assert(not S.send and not S.verify and not S.ack and DB.transaction == tx and DB
 assert(DB.spent == 107 and DB.buyCount == 7 and clock.posts == 0 and clock.queries == 0)
 ''')
 
-    def test_recheck_unproven_transaction_keeps_unknown_without_receipt(self):
+    def test_legacy_recheck_archives_unproven_sell_without_confirming_or_resuming(self):
         self.check_lua('''
 local clock, tx = verificationClock(), pendingSell()
 S.running, DB.unknown = false, true
 owned({ownRow(99, 43, 20, 3372), ownRow(123, 44, 5, 3372)})
 command("WAA1|wrongprice|RECHECK", false, true)
 for attempt=1,3 do clock.now = 99 + attempt; tick(); onEvent("OWNED_AUCTIONS_UPDATED") end
-assert(DB.transaction == tx and DB.unknown and not DB.reconciledSell and not S.running)
+clock.now = 108
+tick()
+assert(not DB.transaction and not DB.unknown and not DB.reconciledSell and not S.running)
+assert(DB.unconfirmedSell.transaction == tx and not DB.receipts)
 assert(DB.spent == 107 and DB.buyCount == 7 and clock.posts == 0 and clock.queries == 3)
 ''')
 
@@ -1175,7 +1197,7 @@ for _, rows in ipairs({{active, sold}, {sold, active}}) do
     DB.transaction = {kind="cancel", itemId=3371, qty=3, price=43, auctionId=123, actionId="8", cancelNew=true}
     S.op = {kind="owned", purpose="verify"}
     finishOwned()
-    assert(DB.transaction and DB.unknown and not S.lastPost.sold and not S.lastPost.cancelled)
+    assert(not DB.transaction and not DB.unknown and not S.lastPost and #DB.failureArchive>=1)
 end
 ''')
 
@@ -1198,7 +1220,7 @@ local it = market({row(10, 100, 4)}, r)
 it.at = 1000
 local sent = false
 AH.PostCommodity = function() sent = true end
-bagItems = function() return 10, {}, 10 end
+stock(10)
 Enum = {ItemCommodityStatus={Commodity=1}, AuctionHouseSortOrder={Name=0}}
 AH.GetItemCommodityStatus = function() return 1 end
 AH.CalculateCommodityDeposit = function() return 0 end

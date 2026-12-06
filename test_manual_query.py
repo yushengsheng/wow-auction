@@ -123,16 +123,22 @@ assert(S.running and S.send.kind == "owned" and S.readRecoveryCount == 0)
 ''')
 
     def test_manual_query_never_erases_submitted_transaction(self):
-        self.check_lua(HOOKS + r'''
-local tx = pendingSell()
-S.op = {kind="sell",deadline=110}
+        for kind in ("buy", "sell", "cancel"):
+            with self.subTest(kind=kind):
+                self.check_lua(HOOKS + r'''
+local tx = pendingSell({kind="KIND",total=TOTAL})
+local counts = DB.counts
+S.op = {kind="KIND",deadline=110}
 local original = S.op
 AH.SendBrowseQuery({})
 assert(DB.transaction == tx and S.op == original and not S.readResume)
 assert(snapshot().manualBusy)
 clock.now = 111; tick()
-assert(DB.transaction == tx and DB.unknown and not S.running and clock.posts == 0)
-''')
+if tx.kind == "sell" then
+    assert(not DB.transaction and not DB.unknown and S.running and DB.unconfirmedSell.transaction == tx)
+else assert(not DB.transaction and not DB.unknown and S.running and DB.failureArchive[1].transaction==tx) end
+assert(clock.posts == 0 and DB.spent == 107 and DB.buyCount == 7 and DB.counts == counts and not DB.receipts)
+'''.replace("KIND", kind).replace("TOTAL", "215" if kind == "buy" else "0"))
 
     def test_manual_browse_cannot_bypass_exhausted_retry_interval(self):
         self.check_lua(HOOKS + r'''
@@ -189,14 +195,16 @@ end
     def test_submitted_verification_keeps_absolute_deadline(self):
         self.check_lua(HOOKS + r'''
 local tx = pendingSell()
+local counts = DB.counts
 owned({})
 beginSellVerification()
 AH.SendSearchQuery({itemID=3372})
 tick()
 assert(DB.transaction == tx and clock.queries == 1 and S.verify)
 clock.now = 108; tick()
-assert(DB.transaction == tx and DB.unknown and not S.running and not S.verify)
-assert(clock.posts == 0 and DB.spent == 107 and DB.buyCount == 7)
+assert(not DB.transaction and not DB.unknown and S.running and not S.verify)
+assert(DB.unconfirmedSell.transaction == tx and DB.unconfirmedSell.status == "unconfirmed")
+assert(clock.posts == 0 and DB.spent == 107 and DB.buyCount == 7 and DB.counts == counts and not DB.receipts)
 ''')
 
     def test_quote_timeout_reports_same_action_not_sent(self):

@@ -157,14 +157,15 @@ class RuleProgressTests(unittest.TestCase):
         self.assertIn('error', result)
         self.assertEqual(self.store._db.execute("SELECT value FROM metadata WHERE key LIKE 'rule-progress:%'").fetchone()[0], 'broken')
 
-    def test_display_query_failure_does_not_change_accounting_protection(self):
+    def test_display_query_failure_and_bad_receipt_remain_unknown_without_blocking(self):
         with patch.object(self.store, '_rule_progress', side_effect=AccountingError('display query failed')):
             result = self.store.rule_progress(self.state(), self.rules)
         self.assertIsNone(result['items']['3371']['sold'])
         self.assertEqual(result['items']['3371']['bought'], 2)
         self.assertIn('error', result)
-        with self.assertRaises(AccountingError):
-            self.store.observe(self.state(receipts=[{'status': 'unknown'}]), self.rules)
+        self.assertEqual(self.store.observe(self.state(receipts=[{'status': 'unknown'}]), self.rules), 0)
+        self.assertIn('已隔离', self.store.warning())
+        self.assertEqual(self.store.summary()['purchaseCount'], 0)
 
     def test_journal_publishes_derived_values_after_authoritative_accounting(self):
         journal = object.__new__(Journal)

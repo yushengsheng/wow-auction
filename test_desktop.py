@@ -12,7 +12,7 @@ import zlib
 import unittest
 from unittest.mock import Mock, patch
 
-from desktop import App, Config, Driver, Freshness, Ledger, ProtocolClient, Rule, ValidationError, copper_text, main, make_command, parse_snapshot, run_limited
+from desktop import check_trade_capabilities, App, Config, Driver, Freshness, Ledger, ProtocolClient, Rule, ValidationError, copper_text, main, make_command, parse_snapshot, run_limited
 from winbridge import BridgeError, BridgeTimeout, F12Listener, FocusError, InputStopped, KBDLLHOOKSTRUCT, VK_F12, WindowsBridge
 from memory_bridge import MemoryBridgeError, MemoryReader, decode_envelope
 
@@ -25,8 +25,8 @@ def snapshot(seq=1, **overrides):
              "items": [{"id": 3372, "name": "铅瓶", "price": 100, "available": 5,
                         "owned": 0, "bag": 5, "bought": 0, "sold": 0, "at": 0}],
              "events": [], "configAck": "fixture-config", "configRevision": 1,
-             "runId": "fixture-run", "runActive": True, "runStartRequest": "start",
-             "telemetry": {"rulesVersion": 4, "hotConfigVersion": 1, "recoveryVersion": 1, "randomIntervalVersion": 1, "fairSchedulingVersion": 1,
+             "runId": "fixture-run", "runActive": True, "runPaused": False, "runStartRequest": "start",
+             "telemetry": {"rulesVersion": 4, "hotConfigVersion": 1, "recoveryVersion": 1, "randomIntervalVersion": 1, "fairSchedulingVersion": 1, "tradeSafetyVersion": 1, "auctionDurationVersion": 1, "stopVersion": 1, "pauseResumeVersion": 1, "universalPauseVersion": 1, "stopKeyVersion": 1, "autonomousRecoveryVersion": 1,
                            "challenge": "a" * 32, "frameSeq": seq, "publishedAt": 0}}
     value.update(overrides)
     if value["pending"]:
@@ -110,7 +110,7 @@ class RuleTests(unittest.TestCase):
 
     def test_wire_command_matches_extended_rule_protocol(self):
         self.assertEqual(make_command("CONFIG", "abc", Config()),
-                     "WAA1|abc|CONFIG|150|19|3372,0,1,1,46,100,5,5,0,0,1,1,1,1,2,50,1,0,0;3371,19,1,1,0,0,0,0,0,0,1,1,1,1,2,50,1,0,0|210")
+                     "WAA1|abc|CONFIG|150|19|3372,0,1,1,46,100,5,5,0,0,1,1,1,1,2,50,1,0,0,24;3371,19,1,1,0,0,0,0,0,0,1,1,1,1,2,50,1,0,0,24|210")
         self.assertEqual(make_command("PAUSE", "abc"), "WAA1|abc|PAUSE")
         self.assertEqual(make_command("ARM", "abc", action_id="14"), "WAA1|abc|ARM|14")
         self.assertEqual(make_command("CANCELNEW", "abc", auction_id=123), "WAA1|abc|CANCELNEW|123")
@@ -126,8 +126,8 @@ class SnapshotTests(unittest.TestCase):
         parsed = parse_snapshot(json.dumps(value))
         self.assertEqual(parsed["telemetry"]["fairSchedulingVersion"], 0)
         with self.assertRaisesRegex(ValidationError, "多物品轮转"):
-            Driver._check_capabilities(parsed)
-        Driver._check_capabilities(parse_snapshot(json.dumps(snapshot())))
+            check_trade_capabilities(parsed)
+        check_trade_capabilities(parse_snapshot(json.dumps(snapshot())))
 
     def test_optional_strategy_reason_keeps_legacy_snapshots_compatible(self):
         value = snapshot()
@@ -361,7 +361,7 @@ class ClientTests(unittest.TestCase):
             ProtocolClient(bridge).step()
         self.assertEqual(bridge.actions, 0)
 
-    def test_changed_arm_target_never_executes_and_retains_intent(self):
+    def test_changed_arm_target_never_executes_and_discards_unsent_intent(self):
         def changed(bridge):
             return snapshot(3, running=True, phase="ready", pending="buy", actionId="2", ack=bridge.commands[-1].split("|")[1])
         bridge = FakeBridge([snapshot(1, running=True, phase="ready", pending="buy"),
@@ -370,7 +370,7 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             ProtocolClient(bridge, ledger=ledger).step()
         self.assertEqual(bridge.actions, 0)
-        self.assertEqual(ledger.state["pending"]["actionId"], "1")
+        self.assertIsNone(ledger.state["pending"])
 
     def test_failed_journal_write_prevents_even_arm_command(self):
         bridge = FakeBridge([snapshot(1, running=True, phase="ready", pending="buy")])
@@ -1021,7 +1021,7 @@ class RuleNameTests(unittest.TestCase):
             app.update_names([{'id': 3372, 'name': '物品 3372'}, {'id': 3371, 'name': '空瓶'}])
         self.assertEqual(app.item_names, {3371: '空瓶'})
         app.table.delete.assert_not_called()
-        self.assertEqual(Config().rules[0].wire(), '3372,0,1,1,46,100,5,5,0,0,1,1,1,1,2,50,1,0,0')
+        self.assertEqual(Config().rules[0].wire(), '3372,0,1,1,46,100,5,5,0,0,1,1,1,1,2,50,1,0,0,24')
 
 
 class F12ListenerTests(unittest.TestCase):
@@ -1162,9 +1162,11 @@ class F12ListenerTests(unittest.TestCase):
     def test_f12_reason_survives_background_read_interruption(self):
         bridge = object.__new__(WindowsBridge)
         bridge._last_frame = None
-        bridge.send_command = Mock(side_effect=InputStopped("F12 紧急停止已锁存"))
+        bridge._check_stop = Mock(side_effect=InputStopped("F12 紧急停止已锁存"))
+        bridge.send_command = Mock()
         with self.assertRaisesRegex(InputStopped, "F12"):
             bridge.read_snapshot()
+        bridge.send_command.assert_not_called()
 
     def test_driver_failure_records_f12_even_if_cleanup_error_wins(self):
         driver = object.__new__(Driver)
@@ -1353,39 +1355,20 @@ class FiniteRunTests(unittest.TestCase):
         self.assertAlmostEqual(driver.next_poll, 100.05)
         driver.client.step.assert_called_once()
 
-    def test_normal_end_observes_submitted_action_before_pause(self):
-        driver = object.__new__(Driver)
-        driver.config = Config()
-        driver.active = True
-        driver.stop = threading.Event()
-        driver.shutdown = threading.Event()
-        driver.failed = threading.Event()
-        driver.interrupted = threading.Event()
-        driver.emergency = Mock()
-        driver.bridge = Mock(spec=["assert_ready", "delay"])
-        driver.client = Mock()
-        driver.ledger = MemoryLedger()
-        driver.ledger.state["pending"] = {"actionId": "1"}
-        driver._ensure_bridge = Mock()
-        driver.journal = Mock()
-        driver.notify = Mock()
-        observations = []
-        def observe():
-            observations.append("snapshot")
-            if len(observations) == 1:
-                return snapshot(1, running=True, phase="wait", transaction=True)
-            driver.ledger.state["pending"] = None
-            return snapshot(2, running=True)
-        driver.client.snapshot.side_effect = observe
-        driver.client.command.side_effect = lambda operation: (
-            self.assertIsNone(driver.ledger.state["pending"]), snapshot(3)
-        )[1]
+    def test_normal_end_stops_addon_without_waiting_to_submit_more_actions(self):
+        from test_hot_update import driver as make_driver
+        driver = make_driver()
+        driver.client.stop_automation.return_value = snapshot(2)
         with patch("desktop.time.monotonic", return_value=100):
             result = driver._job("request", "PAUSE", None, 0, False)
-        self.assertEqual(len(observations), 2)
-        driver.client.command.assert_called_once_with("PAUSE")
+        driver.client.stop_automation.assert_called_once_with("request", "")
+        driver.client.snapshot.assert_not_called()
+        driver.client.command.assert_not_called()
         self.assertFalse(result["running"])
         self.assertFalse(driver.active)
+        self.assertTrue(driver.stop.is_set())
+        self.assertTrue(driver._game_stop["confirmed"])
+
 
 
 if __name__ == "__main__":

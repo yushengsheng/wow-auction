@@ -7,15 +7,70 @@ from pathlib import Path
 import struct
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 import addon_installer as installer
 
 
+def process_kernel(*, first_error=None, next_error=18):
+    kernel = Mock()
+    kernel.CreateToolhelp32Snapshot.return_value = 123
+    kernel.CloseHandle.return_value = 1
+
+    def first(snapshot, entry):
+        if first_error is not None:
+            installer.ctypes.set_last_error(first_error)
+            return 0
+        entry._obj.szExeFile = "unrelated.exe"
+        return 1
+
+    def next_process(snapshot, entry):
+        if next_error is not None:
+            installer.ctypes.set_last_error(next_error)
+        return 0
+
+    kernel.Process32FirstW.side_effect = first
+    kernel.Process32NextW.side_effect = next_process
+    return kernel
+
+
+@unittest.skipUnless(os.name == "nt", "Windows process enumeration required")
+class ProcessEnumerationTests(unittest.TestCase):
+    def test_normal_empty_or_completed_snapshot_is_accepted(self):
+        for first_error in (18, None):
+            kernel = process_kernel(first_error=first_error)
+            with self.subTest(first_error=first_error), patch.object(installer.ctypes, "WinDLL", return_value=kernel):
+                self.assertEqual(installer._process_paths({"wow.exe"}, strict=True), [])
+            kernel.CloseHandle.assert_called_once_with(123)
+
+    def test_first_failure_and_incomplete_snapshot_are_not_game_closed(self):
+        for stage in ("first", "next"):
+            for error in (0, 5, 6):
+                kernel = process_kernel(**{stage + "_error": error})
+                with self.subTest(stage=stage, error=error), patch.object(installer.ctypes, "WinDLL", return_value=kernel):
+                    with self.assertRaises(installer.InstallerError):
+                        installer._process_paths({"wow.exe"}, strict=True)
+                kernel.CloseHandle.assert_called_once_with(123)
+
+    def test_missing_error_does_not_reuse_stale_end_of_list_code(self):
+        kernel = process_kernel(next_error=None)
+        def first(snapshot, entry):
+            entry._obj.szExeFile = "unrelated.exe"
+            installer.ctypes.set_last_error(18)
+            return 1
+        kernel.Process32FirstW.side_effect = first
+        with patch.object(installer.ctypes, "WinDLL", return_value=kernel):
+            with self.assertRaises(installer.InstallerError):
+                installer._process_paths({"wow.exe"}, strict=True)
+        kernel.CloseHandle.assert_called_once_with(123)
+
+
 class InstallerTests(unittest.TestCase):
     def setUp(self):
-        self.directory = Path(__file__).resolve().parent / "测试文件夹" / "release-060" / "installer" / uuid.uuid4().hex
+        default_root = Path(__file__).resolve().parent / "测试文件夹" / "release-060" / "installer"
+        test_root = Path(os.environ.get("WAA_INSTALLER_TEST_ROOT", default_root))
+        self.directory = test_root / uuid.uuid4().hex
         self.directory.mkdir(parents=True)
         (self.directory / "OWNER.txt").write_text("test_addon_installer.py fixture", encoding="utf-8")
         self.client = self.make_client("game")
@@ -86,7 +141,9 @@ class InstallerTests(unittest.TestCase):
 
     def test_discovery_deduplicates_but_preserves_multiple_clients(self):
         second = self.make_client("second")
-        with patch.object(installer, "_registry_roots", return_value=[]), patch.object(installer, "_newbeebox_roots", return_value=[]), patch.dict(os.environ, {}, clear=True):
+        # Replacing the mapping leaves the native Windows environment intact;
+        # clearing/restoring it drops inherited empty values used by child tools.
+        with patch.object(installer, "_registry_roots", return_value=[]), patch.object(installer, "_newbeebox_roots", return_value=[]), patch.object(installer.os, "environ", {}):
             clients = installer.discover_clients([self.client, self.client / "Wow.exe", second])
         self.assertEqual(len(clients), 2)
         self.assertEqual({client.root for client in clients}, {self.client.resolve(), second.resolve()})
@@ -96,11 +153,12 @@ class InstallerTests(unittest.TestCase):
         box = roaming / "NewBeeBox"
         box.mkdir(parents=True)
         (box / "db.json").write_text(json.dumps({"localGameInfoStorage": [{"localGameUrl": str(self.client.parent)}], "token": {"path": str(self.directory / "credential")}}), encoding="utf-8")
-        with patch.dict(os.environ, {"APPDATA": str(roaming)}):
+        with patch.object(installer.os, "environ", {"APPDATA": str(roaming)}):
             self.assertEqual(installer._newbeebox_roots(), [self.client.parent])
 
     def test_fresh_install_without_account_reports_first_login(self):
         result = self.install()
+        self.assertFalse(result.activation_deferred)
         self.assertTrue(result.first_login)
         self.assertEqual(result.enabled_files, 0)
         self.assertIn("首次登录", result.message)
@@ -117,6 +175,7 @@ class InstallerTests(unittest.TestCase):
         other.mkdir()
         (other / "data.lua").write_bytes(b"other addon")
         result = self.install()
+        self.assertFalse(result.activation_deferred)
         self.assertEqual(result.enabled_files, 2)
         self.assertFalse(result.first_login)
         self.assertEqual(installer._tree_digest(result.backup_path / installer.ADDON_NAME), old)
@@ -163,12 +222,46 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(installer.InstallerError, "目录联接"):
                 installer.inspect_client(self.client)
 
-    def test_running_game_prevents_any_mutation(self):
-        with patch.object(installer, "_process_paths", return_value=[self.client / "Wow.exe"]):
-            with self.assertRaisesRegex(installer.InstallerError, "完全退出"):
-                self.install()
-        self.assertFalse(self.target.exists())
-        self.assertFalse(self.backups.exists())
+    def test_running_game_installs_files_without_accessing_settings(self):
+        old = self.old_addon()
+        settings = self.settings()
+        before = [path.read_bytes() for path in settings]
+        with patch.object(installer, "_process_paths", return_value=[self.client / "Wow.exe"]), patch.object(installer, "_settings_targets", side_effect=AssertionError("Running install must not inspect WTF")), patch.object(installer, "_atomic_write", side_effect=AssertionError("Running install must not write settings")):
+            result = self.install()
+        self.assertTrue(result.activation_deferred)
+        self.assertFalse(result.first_login)
+        self.assertEqual(result.enabled_files, 0)
+        self.assertIn("重载界面", result.message)
+        self.assertIn("重启游戏", result.message)
+        self.assertNotIn("已写入启用", result.message)
+        self.assertEqual(installer._tree_digest(self.target), installer._tree_digest(self.source))
+        self.assertEqual(installer._tree_digest(result.backup_path / installer.ADDON_NAME), old)
+        self.assertEqual([path.read_bytes() for path in settings], before)
+
+    def test_unknown_process_state_defers_activation_and_skips_wtf(self):
+        for failure in (installer.InstallerError("fixture unknown process"), OSError("fixture process query failure")):
+            with self.subTest(failure=type(failure).__name__), patch.object(installer, "_process_paths", side_effect=failure), patch.object(installer, "_settings_targets", side_effect=AssertionError("Unknown state must not inspect WTF")):
+                result = self.install()
+            self.assertTrue(result.activation_deferred)
+            self.assertEqual(result.enabled_files, 0)
+            self.assertFalse((self.client / "WTF").exists())
+            self.assertEqual(installer._tree_digest(self.target), installer._tree_digest(self.source))
+
+    @unittest.skipUnless(os.name == "nt", "Windows process enumeration required")
+    def test_incomplete_native_snapshot_installs_files_without_touching_wtf(self):
+        old = self.old_addon()
+        self.settings()
+        before = installer._tree_digest(self.client / "WTF")
+        self.process_patch.stop()
+        kernel = process_kernel(next_error=5)
+        with patch.object(installer.ctypes, "WinDLL", return_value=kernel), patch.object(installer, "_settings_targets", side_effect=AssertionError("Incomplete process list must not inspect WTF")), patch.object(installer, "_atomic_write", side_effect=AssertionError("Incomplete process list must not write settings")):
+            result = self.install()
+        self.assertTrue(result.activation_deferred)
+        self.assertEqual(result.enabled_files, 0)
+        self.assertEqual(installer._tree_digest(self.target), installer._tree_digest(self.source))
+        self.assertEqual(installer._tree_digest(result.backup_path / installer.ADDON_NAME), old)
+        self.assertEqual(installer._tree_digest(self.client / "WTF"), before)
+        kernel.CloseHandle.assert_called_once_with(123)
 
     def test_invalid_bundled_resource_does_not_modify_client(self):
         (self.source / "WoWAuctionAssist.toc").write_text("## Interface: 11507\n", encoding="utf-8")
@@ -183,6 +276,51 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(installer.InstallerError, "安装锁"):
             self.install()
         self.assertEqual(lock.read_text(encoding="ascii"), "fixture")
+
+    def test_failed_new_lock_write_or_close_does_not_leave_stale_lock(self):
+        lock = self.client / ".WoWAuctionAssist-install.lock"
+        original_open = Path.open
+
+        for failure in ("write", "close"):
+            class BrokenLock:
+                def __init__(self, stream):
+                    self.stream = stream
+
+                def __enter__(self):
+                    return self
+
+                def write(self, data):
+                    if failure == "write":
+                        raise OSError("fixture lock write failure")
+                    return self.stream.write(data)
+
+                def __exit__(self, *args):
+                    self.stream.close()
+                    if failure == "close":
+                        raise OSError("fixture lock close failure")
+
+            def fail_lock(path, *args, **kwargs):
+                stream = original_open(path, *args, **kwargs)
+                return BrokenLock(stream) if path == lock else stream
+
+            with self.subTest(failure=failure), patch.object(Path, "open", fail_lock):
+                with self.assertRaises(installer.InstallerError):
+                    self.install()
+            self.assertFalse(lock.exists())
+            self.assertFalse(self.target.exists())
+        self.assertFalse(self.install().activation_deferred)
+
+    def test_unchanged_denied_setting_is_not_reported_as_failed_rollback(self):
+        old = self.old_addon()
+        settings = self.settings()
+        before = [path.read_bytes() for path in settings]
+        with patch.object(installer, "_atomic_write", side_effect=PermissionError("fixture read-only settings")) as write:
+            with self.assertRaisesRegex(installer.InstallerError, "没有写入权限") as caught:
+                self.install()
+        self.assertNotIn("回滚未完整完成", str(caught.exception))
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual([path.read_bytes() for path in settings], before)
+        self.assertEqual(installer._tree_digest(self.target), old)
 
     def test_backup_inside_target_is_rejected(self):
         old = self.old_addon()
@@ -244,9 +382,20 @@ class InstallerTests(unittest.TestCase):
     def test_game_start_during_staging_stops_before_replacement(self):
         old = self.old_addon()
         with patch.object(installer, "_ensure_game_closed", side_effect=[None, installer.InstallerError("fixture game started")]):
-            with self.assertRaisesRegex(installer.InstallerError, "fixture game started"):
+            with self.assertRaisesRegex(installer.InstallerError, "安装期间无法继续确认游戏已关闭"):
                 self.install()
         self.assertEqual(installer._tree_digest(self.target), old)
+
+    def test_game_start_after_first_setting_write_rolls_back_install(self):
+        old = self.old_addon()
+        settings = self.settings()
+        before = [path.read_bytes() for path in settings]
+        checks = [None, None, None, installer.InstallerError("fixture game started")]
+        with patch.object(installer, "_ensure_game_closed", side_effect=checks):
+            with self.assertRaisesRegex(installer.InstallerError, "请重新安装"):
+                self.install()
+        self.assertEqual(installer._tree_digest(self.target), old)
+        self.assertEqual([path.read_bytes() for path in settings], before)
 
     def test_rollback_removes_account_setting_created_by_failed_install(self):
         old = self.old_addon()
@@ -272,6 +421,8 @@ class InstallerTests(unittest.TestCase):
 
         def fail_install_and_one_restore(path, data):
             if path == character:
+                if b"WoWAuctionAssist: enabled" in data:
+                    original(path, data)
                 raise installer.InstallerError("fixture inaccessible settings")
             return original(path, data)
 

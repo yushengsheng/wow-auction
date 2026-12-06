@@ -349,7 +349,7 @@ class AuctionHouseWaitingTests(unittest.TestCase):
                 self.assertEqual(bridge.actions, 1)
                 self.assertEqual(len(bridge.commands), 1)
 
-    def test_closed_arm_with_unknown_or_transaction_keeps_preparation(self):
+    def test_closed_arm_keeps_preparation_only_for_unknown_or_transaction(self):
         for changes in ({"unknown": True}, {"transaction": True}, {"error": "uncertain"}, {"running": False}):
             with self.subTest(changes=changes):
                 closed = snapshot(3, running=True, ah=False, phase="wait")
@@ -357,7 +357,8 @@ class AuctionHouseWaitingTests(unittest.TestCase):
                 run, bridge = self.poll_frames([ready(1), ready(2), closed])
                 with self.assertRaises(ValidationError):
                     run._poll()
-                self.assertIsNotNone(run.ledger.state["pending"])
+                self.assertEqual(run.ledger.state["pending"] is not None,
+                                 bool(changes.get("unknown") or changes.get("transaction")))
                 self.assertFalse(bridge.commands)
                 self.assertEqual(bridge.actions, 0)
 
@@ -587,7 +588,7 @@ class HotUpdateSubmissionTests(unittest.TestCase):
         self.assertFalse(bridge.commands)
         self.assertEqual(bridge.actions, 0)
 
-    def test_edit_after_arm_cancels_without_action_key_and_settles_via_config(self):
+    def test_edit_after_arm_discards_unsent_intent_before_config(self):
         run = driver()
         frozen = []
         def arm_ack(bridge):
@@ -598,7 +599,7 @@ class HotUpdateSubmissionTests(unittest.TestCase):
         client = self.client(run, bridge, lambda value: frozen.append((run.ledger.state["pending"], run.config.rules[0].costCopper)))
         current = client.step()
         self.assertEqual(bridge.actions, 0)
-        self.assertIsNotNone(run.ledger.state["pending"])
+        self.assertIsNone(run.ledger.state["pending"])
         self.assertEqual(frozen[0][1], 20)
         self.assertTrue(run._apply_pending_config(current))
         self.assertIsNone(run.ledger.state["pending"])
@@ -632,13 +633,13 @@ class HotUpdateSubmissionTests(unittest.TestCase):
         self.assertEqual(bridge.actions, 0)
         self.assertEqual(run.ledger.state["spent"], 0)
 
-    def test_failed_cost_prepare_prevents_even_arm_and_preserves_intent(self):
+    def test_failed_cost_prepare_prevents_even_arm_and_discards_unsent_intent(self):
         run = driver()
         bridge = FakeBridge([ready()])
         prepare = Mock(side_effect=OSError("fixture accounting failure"))
         with self.assertRaises(OSError):
             self.client(run, bridge, prepare).step()
-        self.assertIsNotNone(run.ledger.state["pending"])
+        self.assertIsNone(run.ledger.state["pending"])
         self.assertFalse(bridge.commands)
         self.assertEqual(bridge.actions, 0)
 

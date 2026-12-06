@@ -14,6 +14,10 @@ class InstallerDialog:
         self.app = app
         self.busy = False
         self.clients = []
+        self._installed_result = None
+        self._installed_executable = None
+        self._closed = False
+        self._fit_after = None
         self.results = queue.Queue()
         self.window = tk.Toplevel(app.root)
         self.window.title("安装 / 启用和平插件")
@@ -23,8 +27,8 @@ class InstallerDialog:
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         frame = ttk.Frame(self.window, padding=18)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="请先退出魔兽客户端，再安装或更新插件。", font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
-        ttk.Label(frame, text="只安装无限版的“和平”；保留其他插件、账号设置和交易历史。", wraplength=620).pack(anchor="w", pady=8)
+        ttk.Label(frame, text="游戏运行中也可安装或更新插件文件。", font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="运行中安装后按提示启用并重载界面；游戏关闭时自动写入启用设置。只安装无限版“和平”，保留其他插件和已有数据。", wraplength=620).pack(anchor="w", pady=8)
         self.choice = ttk.Combobox(frame, state="readonly")
         self.choice.pack(fill="x", pady=8)
         bar = ttk.Frame(frame)
@@ -33,19 +37,59 @@ class InstallerDialog:
         self.discover_button.pack(side="left")
         self.browse_button = ttk.Button(bar, text="选择游戏目录…", command=self.browse)
         self.browse_button.pack(side="left", padx=8)
-        self.install_button = ttk.Button(bar, text="安装并启用", command=self.install)
+        self.install_button = ttk.Button(bar, text="安装 / 更新", command=self.install)
         self.install_button.pack(side="right")
+        self.retry_button = ttk.Button(bar, text="重试助手配置", command=self.retry_config)
         self.status = tk.StringVar(value="正在查找无限客户端…")
         self.note = ttk.Label(frame, textvariable=self.status, wraplength=620)
         self.note.pack(anchor="w", fill="x", pady=16)
-        frame.bind("<Configure>", lambda e: self.note.configure(wraplength=max(300, e.width - 36)))
+        frame.bind("<Configure>", self._layout_changed)
+        self._status_trace = self.status.trace_add("write", self._schedule_fit)
+        self.window.bind("<Destroy>", self._stop_layout, add="+")
         self.window.grab_set()
         self.discover()
+
+    def _layout_changed(self, event):
+        wrap = max(300, event.width - 36)
+        if int(self.note.cget("wraplength")) != wrap:
+            self.note.configure(wraplength=wrap)
+        self._schedule_fit()
+
+    def _schedule_fit(self, *args):
+        if not self._closed and self._fit_after is None:
+            self._fit_after = self.window.after_idle(self._fit_height)
+
+    def _fit_height(self):
+        try:
+            if self._closed:
+                return
+            # Keep the pending token while Tk settles geometry, coalescing its
+            # Configure events instead of recursively scheduling more fits.
+            self.window.update_idletasks()
+            if self._closed:
+                return
+            height = min(self.window.winfo_reqheight(), max(310, self.window.winfo_screenheight() - 80))
+            if height > self.window.winfo_height():
+                self.window.geometry(f"{self.window.winfo_width()}x{height}")
+        except tk.TclError:
+            pass
+        finally:
+            self._fit_after = None
+
+    def _stop_layout(self, event=None):
+        if self._closed or (event is not None and event.widget is not self.window):
+            return
+        self._closed = True
+        if self._fit_after is not None:
+            self.window.after_cancel(self._fit_after)
+            self._fit_after = None
+        self.status.trace_remove("write", self._status_trace)
 
     def close(self):
         if self.busy:
             self.status.set("正在处理，请等待完成后关闭。")
             return
+        self._stop_layout()
         self.window.destroy()
         self.app._installer_dialog = None
 
@@ -53,7 +97,7 @@ class InstallerDialog:
         if self.busy:
             return
         self.busy = True
-        for control in (self.discover_button, self.browse_button, self.install_button):
+        for control in (self.discover_button, self.browse_button, self.install_button, self.retry_button):
             control.configure(state="disabled")
         self.choice.configure(state="disabled")
         def run():
@@ -77,12 +121,16 @@ class InstallerDialog:
             self._work("inspect", lambda: [installer.inspect_client(Path(path))])
 
     def install(self):
+        if self.busy:
+            return
         index = self.choice.current()
         if not 0 <= index < len(self.clients):
             self.status.set("请先选择一个已核验的无限客户端。")
             return
         self.selected = self.clients[index]
-        self.status.set("正在备份、安装并启用插件…")
+        self._installed_result = self._installed_executable = None
+        self.retry_button.pack_forget()
+        self.status.set("正在备份并安装插件；将按游戏状态处理启用设置…")
         self._work("install", lambda: installer.install_addon(self.selected,
             source_dir=self.app.core.RESOURCE_ROOT / "addon" / "WoWAuctionAssist",
             backup_root=self.app.core.ROOT / "备份" / "插件安装"))
@@ -94,12 +142,14 @@ class InstallerDialog:
             self.window.after(100, self._poll)
             return
         self.busy = False
-        for control in (self.discover_button, self.browse_button, self.install_button):
+        for control in (self.discover_button, self.browse_button, self.install_button, self.retry_button):
             control.configure(state="normal")
         self.choice.configure(state="readonly")
         if isinstance(result, Exception):
-            self.status.set(str(result) if isinstance(result, installer.InstallerError)
-                            else "操作未完成。请检查目录权限或关闭游戏后重试。")
+            stage = {"discover": "查找客户端", "inspect": "核验客户端", "install": "安装插件"}.get(operation, "操作")
+            message = self._error_message(stage, result)
+            self.status.set(message)
+            messagebox.showerror(stage + "未完成", message, parent=self.window)
             return
         if operation in {"discover", "inspect"}:
             self.clients = result
@@ -107,19 +157,50 @@ class InstallerDialog:
             self.choice.set("")
             if len(result) == 1:
                 self.choice.current(0)
-                self.status.set("已找到无限客户端，点击“安装并启用”。")
+                self.status.set("已找到无限客户端，点击“安装 / 更新”。")
             else:
                 self.status.set("找到多个客户端，请选择需要安装的一个。" if result else
                                 "未自动找到。请点击“选择游戏目录”，选择无限版 _forever_ 文件夹。")
             return
+        self._installed_result = result
+        self._installed_executable = self.selected.executable
+        self.retry_config()
+
+    @staticmethod
+    def _error_message(stage, error):
+        if isinstance(error, installer.InstallerError):
+            return stage + "未完成：" + str(error)
+        return f"{stage}未完成（{type(error).__name__}）。请保留此提示以便定位。"
+
+    def retry_config(self):
+        if self.busy or self._installed_result is None:
+            return
+        result = self._installed_result
+        deferred = getattr(result, "activation_deferred", False)
+        title = "插件文件安装完成" if deferred else "插件安装完成"
+        warning = ""
         try:
-            config = replace(self.app.read_config(), game_exe=str(self.selected.executable))
+            # Only persist the selected path; unfinished form edits stay in the UI.
+            config = replace(self.app.config, game_exe=str(self._installed_executable))
             self.app.core.save_config(self.app.config_path, config)
             self.app.config = config
-            self.app.driver.update_config(config)
-        except (ValueError, OSError):
-            self.status.set("插件已安装，但助手未能保存游戏路径。请检查助手目录写入权限后重新安装。")
+        except Exception as exc:
+            warning = self._error_message("保存助手游戏路径", exc)
+        if not warning:
+            try:
+                self.app.driver.update_config(config)
+            except Exception as exc:
+                warning = self._error_message("应用助手配置", exc)
+        if warning:
+            message = (result.message + "\n\n" + warning
+                       + " 插件文件已安装，无需重复安装；可点击“重试助手配置”。")
+            self.status.set(message)
+            self.app.status.set(title + "；助手配置待重试。" + ("尚未自动启用插件。" if deferred else ""))
+            self.retry_button.pack(side="right", padx=8)
+            messagebox.showwarning(title, message, parent=self.window)
             return
+        self._installed_result = self._installed_executable = None
+        self.retry_button.pack_forget()
         self.status.set(result.message)
-        self.app.status.set("插件安装完成。启动游戏并登录角色后，可先查价核对。")
-        messagebox.showinfo("插件安装完成", result.message, parent=self.window)
+        self.app.status.set(title + ("；请按提示启用插件并重载界面。" if deferred else "；可按提示进入游戏后查价核对。"))
+        messagebox.showinfo(title, result.message, parent=self.window)

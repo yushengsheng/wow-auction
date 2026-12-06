@@ -246,34 +246,44 @@ class MemoryReader:
         slots = self._private_read(array, 4 * stride, budget)
         if slots is None:
             return None
+
+        def unchanged():
+            return (self._private_read(pointer_address, 8, budget) == pointer
+                    and self._private_read(array, 4 * stride, budget) == slots)
+
+        def invalid():
+            # A publication can release an old payload before its reader finishes.
+            if strict and not unchanged():
+                raise MemoryFramePending('遥测锚点在双读期间变化，本轮未回退旧字符串')
+            return None
+
         def slot_pointer(index):
             return int.from_bytes(slots[index * stride + offset:index * stride + offset + 8], 'little')
         sequence = struct.unpack_from('<d', slots, 2 * stride + offset)[0]
         if not math.isfinite(sequence) or not 1 <= sequence <= 2**53 or sequence != int(sequence):
-            return None
+            return invalid()
         payload_offset, length_offset = layout['payload_offset'], layout['length_offset']
         for index, prefix in ((0, 'WAA2_SLOT_BEGIN|'), (3, 'WAA2_SLOT_END|')):
             expected = (prefix + layout['session']).encode('ascii')
             data = self._private_read(slot_pointer(index), payload_offset + len(expected), budget)
             if (data is None or data[payload_offset:] != expected
                     or struct.unpack_from('<Q', data, length_offset)[0] != len(expected)):
-                return None
+                return invalid()
         body_pointer = slot_pointer(1)
         string_head = self._private_read(body_pointer, payload_offset, budget)
         if string_head is None:
-            return None
+            return invalid()
         string_length = struct.unpack_from('<Q', string_head, length_offset)[0]
         if not 0 < string_length <= MAX_FRAME:
-            return None
+            return invalid()
         frame = self._candidate(body_pointer + payload_offset, budget, None)
         if strict and frame is not None and frame['value']['seq'] != int(sequence):
             raise MemoryFramePending('遥测锚点正在发布新序号，本轮未回退旧字符串')
         if (frame is None or frame['size'] != string_length or frame['value']['seq'] != int(sequence)
                 or frame['value']['session'] != layout['session'] or self._anchor_hint(frame) != (layout['table'], layout['session'])):
-            return None
+            return invalid()
         # A publish or GC move between slot and payload reads invalidates the whole observation.
-        if (self._private_read(pointer_address, 8, budget) != pointer
-                or self._private_read(array, 4 * stride, budget) != slots):
+        if not unchanged():
             if strict:
                 raise MemoryFramePending('遥测锚点在双读期间变化，本轮未回退旧字符串')
             return None
@@ -329,16 +339,48 @@ class MemoryReader:
         finally:
             budget['bytes'] = max(budget['bytes'], probe['bytes'])
 
-    def find(self, challenge=None, *, receiver_nonce=None, bootstrap_nonce=None, ack=None, closed=False, discover=False, cache_only=False, rebind=False, require_anchor=False, exclude_session=None,
+    def find(self, challenge=None, *, receiver_nonce=None, bootstrap_nonce=None, ack=None, closed=False, discover=False, cache_only=False, rebind=False, require_anchor=False, exclude_session=None, exclude_sessions=None, stale_sessions=None,
              minimum=None, ready=False, bootstrap=False, seconds=DISCOVERY_SECONDS, byte_limit=DISCOVERY_BYTES):
-        if exclude_session is not None and (not rebind or not isinstance(exclude_session, str) or not 1 <= len(exclude_session) <= 128):
-            raise MemoryBridgeError('仅显式恢复发现允许排除已确认不再发布的旧会话')
+        excluded_sessions = set()
+
+        def add_excluded(session):
+            if not rebind or not isinstance(session, str) or not session.isascii() or not 1 <= len(session) <= 128:
+                raise MemoryBridgeError('仅显式恢复发现允许排除已确认不再发布的旧会话')
+            excluded_sessions.add(session)
+            if len(excluded_sessions) > 32:
+                raise MemoryBridgeError('单轮恢复最多排除 32 个旧会话')
+
+        if exclude_session is not None:
+            add_excluded(exclude_session)
+        if exclude_sessions is not None:
+            if not rebind or isinstance(exclude_sessions, (str, bytes)):
+                raise MemoryBridgeError('仅显式恢复发现允许传入有限旧会话集合')
+            try:
+                for index, session in enumerate(exclude_sessions):
+                    if index >= 32:
+                        raise MemoryBridgeError('单轮恢复最多排除 32 个旧会话')
+                    add_excluded(session)
+            except TypeError:
+                raise MemoryBridgeError('旧会话集合必须是有限可迭代对象') from None
+        watermarks = {}
+        if stale_sessions is not None:
+            if not rebind or not isinstance(stale_sessions, dict) or len(stale_sessions) > 128:
+                raise MemoryBridgeError('仅显式恢复发现允许传入最多 128 个旧会话水位')
+            for session, mark in stale_sessions.items():
+                if (not isinstance(session, str) or not session.isascii() or not 1 <= len(session) <= 128
+                        or not isinstance(mark, (tuple, list)) or len(mark) != 2):
+                    raise MemoryBridgeError('旧会话水位格式无效')
+                sequence, published = mark
+                if (type(sequence) is not int or not 1 <= sequence <= 2**53
+                        or type(published) not in (int, float) or not 0 <= published < 10**15
+                        or not math.isfinite(published)):
+                    raise MemoryBridgeError('旧会话水位序号或发布时间无效')
+                watermarks[session] = (sequence, published)
         start = time.monotonic()
         budget = {"deadline": start + seconds, "bytes": 0, "limit": byte_limit, "regions": 0}
         best = None
         visited = set()
         anchor_used = False
-        excluded_session = exclude_session
         read_status = 'read_error'
         progressive = (rebind and discover and require_anchor and not cache_only and minimum is None
                        and all(value is None for value in (challenge, receiver_nonce, bootstrap_nonce, ack)))
@@ -346,7 +388,10 @@ class MemoryReader:
 
         def matches(frame):
             value, telemetry = frame["value"], frame["value"]["telemetry"]
-            if excluded_session is not None and (value['session'] == excluded_session or self._anchor_hint(frame) is None):
+            if excluded_sessions and (value['session'] in excluded_sessions or self._anchor_hint(frame) is None):
+                return False
+            mark = watermarks.get(value['session'])
+            if mark is not None and (value['seq'] <= mark[0] or frame['published'] <= mark[1]):
                 return False
             if challenge is not None and telemetry.get('challenge') != challenge:
                 return False
@@ -410,7 +455,7 @@ class MemoryReader:
             self._save_cache()
             read_status = 'ok'
             saved_progress = getattr(self, '_rebind_progress', None)
-            if saved_progress and (minimum is not None or frame['value']['session'] != saved_progress['key'][1]):
+            if saved_progress and (minimum is not None or frame['value']['session'] not in saved_progress['key'][1]):
                 self._rebind_progress = None
             return frame
 
@@ -447,7 +492,7 @@ class MemoryReader:
                     raise MemoryBridgeError('当前锚点尚未匹配本次回执，本轮未回退旧字符串')
                 # An explicit reload discovery may bind only another session. A
                 # valid or partially read current table never authorizes old Ready copies.
-                excluded_session = anchor['session']
+                excluded_sessions.add(anchor['session'])
             for address in tuple(self.addresses):
                 found = consider(address)
                 if found:
@@ -476,7 +521,7 @@ class MemoryReader:
             else:
                 ranges.extend(self.regions)
             if progressive:
-                key = (getattr(self, 'identity', None), excluded_session)
+                key = (getattr(self, 'identity', None), tuple(sorted(excluded_sessions)), tuple(sorted(watermarks.items())))
                 progress = getattr(self, '_rebind_progress', None)
                 if not progress or progress['key'] != key:
                     # Preserve only positions, never remote bytes, across bounded attempts.

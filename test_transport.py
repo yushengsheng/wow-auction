@@ -38,14 +38,16 @@ class PassiveTransportTests(unittest.TestCase):
         bridge._post.assert_not_called()
         self.assertEqual(bridge._last_frame["value"]["seq"], 2)
 
-    def test_passive_timeout_never_rebinds_or_sends_input(self):
+    def test_passive_timeout_can_fail_recovery_without_sending_input(self):
         bridge = self.bridge()
         before = bridge._last_frame
         bridge._wait_frame = Mock(side_effect=BridgeTimeout("fixture no new publication"))
+        bridge._recover_frame = Mock(side_effect=SnapshotUnavailable("bounded recovery failed"))
         bridge.send_command = Mock()
         with self.assertRaises(SnapshotUnavailable):
             bridge.read_snapshot()
         self.assertIs(bridge._last_frame, before)
+        bridge._recover_frame.assert_called_once_with((before['value']['session'],))
         bridge.send_command.assert_not_called()
         bridge._post.assert_not_called()
 
@@ -56,17 +58,19 @@ class PassiveTransportTests(unittest.TestCase):
             reader.find(require_anchor=True, minimum=current, cache_only=True)
         self.assertEqual(reader.last_stats["regions"], 0)
 
-    def test_invalid_live_anchor_reads_once_without_input_or_heap_fallback(self):
+    def test_invalid_live_anchor_defers_to_explicit_passive_recovery_without_input(self):
         bridge = self.bridge()
         reader, current, budget, _ = test_desktop.MemoryEnvelopeTests().anchor_reader()
         reader.anchor = reader._learn_anchor(current, budget)
         reader._anchor_candidate = Mock(return_value=None)
         reader._candidate = Mock(side_effect=AssertionError('heap fallback forbidden'))
         bridge._reader, bridge._last_frame = reader, current
+        bridge._recover_frame = Mock(side_effect=SnapshotUnavailable("bounded recovery failed"))
         bridge.send_command = Mock()
         with self.assertRaises(SnapshotUnavailable):
             bridge.read_snapshot()
         reader._anchor_candidate.assert_called_once()
+        bridge._recover_frame.assert_called_once_with()
         reader._candidate.assert_not_called()
         bridge.send_command.assert_not_called()
         bridge._post.assert_not_called()
@@ -410,7 +414,7 @@ class QueryBackoffIntegrationTests(unittest.TestCase):
         try:
             lua.luaL_openlibs(state)
             setup = '''
-bagItems = function() return 0, nil, 0 end
+stock(0)
 GetCurrentKeyBoardFocus = function() return nil end
 S.seq = 1
 beginRun("fixture-start")

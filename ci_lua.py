@@ -1,4 +1,4 @@
-"""Build the Lua test runtime on a clean GitHub Actions Windows x64 runner only.
+"""Build the Lua test runtime on Windows x64; local checks require --local.
 
 Official archive and SHA256: https://www.lua.org/ftp/ (verified 2026-12-04).
 This DLL is a CI test dependency, not part of the application release.
@@ -194,17 +194,20 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", "--work-dir", dest="work", required=True, help="New directory below this repository's 测试文件夹")
     parser.add_argument("--github-env", action="store_true", help="Append verified WAA_LUA_DLL to the runner's GITHUB_ENV")
+    parser.add_argument("--local", action="store_true", help="Explicit local test-runtime build; never changes GitHub environment")
     args = parser.parse_args(argv)
-    if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true" or ctypes.sizeof(ctypes.c_void_p) != 8:
+    if os.name != "nt" or ctypes.sizeof(ctypes.c_void_p) != 8 or (not args.local and os.environ.get("GITHUB_ACTIONS") != "true"):
         raise RuntimeError("Lua compilation is restricted to GitHub Actions Windows x64 runners")
+    if args.local and args.github_env:
+        parser.error("--github-env cannot be used for a local test-runtime build")
     requested = Path(args.work)
     work = Path(os.path.abspath(requested if requested.is_absolute() else REPOSITORY / requested))
     boundary = REPOSITORY / "测试文件夹"
-    reject_links(work)
-    if not work.is_relative_to(boundary) or work == boundary or any(character in str(work) for character in '\r\n"%!'):
+    if not work.is_relative_to(boundary) or work == boundary or any(character in str(work) for character in '\r\n"%!&|<>^()'):
         raise RuntimeError("Build directory must be a safe child of this repository's 测试文件夹")
+    reject_links(work)
     work.mkdir(parents=True, exist_ok=False)
-    (work / "OWNER.txt").write_text("ci_lua.py Lua 5.1.5 CI build; retain on failure\n", encoding="utf-8")
+    (work / "OWNER.txt").write_text("ci_lua.py Lua 5.1.5 " + ("local test" if args.local else "CI") + " build; retain on failure\n", encoding="utf-8")
     temporary = work / "temp"
     temporary.mkdir()
     environment = {**os.environ, "TEMP": str(temporary), "TMP": str(temporary)}

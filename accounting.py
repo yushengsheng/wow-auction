@@ -15,12 +15,16 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+from data_upgrade import backup_before_migration, UpgradeBackupError
 import threading
 import time
+import uuid
 
 
 SCHEMA = 2
 MAX_VALUE = 10**15
+QUARANTINE_LIMIT = 1000
+QUARANTINE_BYTES = 128 * 1024
 NOTES = ("仅统计升级后可靠交易凭证；旧日志不推算实际买价。",
          "成本优先采用已记录实际买入的数量加权均价，作为成本参考；不代表完整库存核算。",
          "手续费默认按5%估计，可逐物品配置；不含未取得凭证的保证金损失。",
@@ -31,6 +35,9 @@ NOTES = ("仅统计升级后可靠交易凭证；旧日志不推算实际买价�
 
 class AccountingError(ValueError):
     pass
+
+
+RECORD_ERRORS = (AccountingError, ValueError, TypeError, KeyError, OverflowError, ZeroDivisionError)
 
 
 def _integer(value, label, minimum=0, maximum=MAX_VALUE):
@@ -48,6 +55,31 @@ def _identity(value, label):
 
 def _dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _raw_sql_value(value):
+    if isinstance(value, bytes):
+        return {"type": "bytes", "originalBytes": len(value),
+                "sourceHash": hashlib.sha256(value).hexdigest(),
+                "prefixHex": value[:1024].hex(), "truncated": len(value) > 1024}
+    raise TypeError("会计证据包含不支持的字段类型")
+
+
+def _json_object(value, label):
+    result = json.loads(value)
+    if not isinstance(result, dict):
+        raise AccountingError(label + "结构无效")
+    return result
+
+
+def _stored_entry(value):
+    row = _json_object(value, "原账单")
+    if row.get("kind") not in {"purchase", "listing", "cancel", "sale", "sale_review"}:
+        raise AccountingError("原账单类型无效")
+    _identity(row.get("key"), "原账单身份")
+    _integer(row.get("itemId"), "原账单物品", 1, 10_000_000)
+    _integer(row.get("quantity"), "原账单数量", 0, 10**9)
+    return row
 
 
 def _receipt_key(session, action, kind):
@@ -207,6 +239,13 @@ def _notes(connection):
     reviews = sum(row[0] not in resolved for row in connection.execute("SELECT event_key FROM entries WHERE kind='sale_review'"))
     if reviews:
         notes.append(f"整个账本累计有{reviews}条待核对已售证据；日期筛选不会解除这些核对事项，汇总仅含已确认的观察范围。")
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quarantine'").fetchone():
+        count = connection.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0]
+        if count:
+            notes.append(f"已保留最近{count}条异常会计证据（最多{QUARANTINE_LIMIT}条，超大原文保留摘要），未作为确认成功计入；相关成本或统计待核实。")
+            evicted = connection.execute("SELECT value FROM metadata WHERE key='quarantineEvicted'").fetchone()
+            if evicted:
+                notes.append(f"异常隔离区已累计淘汰{int(evicted[0])}条较早证据；原成交记录与成本记录未删除。")
     return notes
 
 
@@ -246,8 +285,8 @@ def _rule_progress_base(snapshot, rules):
 class AccountingStore:
     """Thread-safe writer; a failed export never loses committed accounting.
 
-    Call observe before any action can advance. An exception must be surfaced,
-    not ignored: retries are safe and a failed daily export is recoverable.
+    Invalid individual evidence is retained separately, without undoing other
+    confirmed records. Database-wide failures must still be surfaced.
     """
 
     def __init__(self, directory: Path | str, *, clock=time.time):
@@ -256,12 +295,25 @@ class AccountingStore:
         self.path = self.directory / "accounting.sqlite3"
         self.clock = clock
         self._lock = threading.RLock()
+        self.export_warning = ""
+        self._observation_cache = None
+        self._quarantine_generation = 0
+        self._view_identity = uuid.uuid4().hex
+        self._view_progress_changes = 0
         self._db = sqlite3.connect(self.path, timeout=5, isolation_level=None, check_same_thread=False)
         try:
             self._db.execute("PRAGMA synchronous=FULL")
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, SCHEMA):
                 raise AccountingError("不支持此会计数据库版本，原账本已保留")
+            tables = {row[0] for row in self._db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            if tables and (version < SCHEMA or "quarantine" not in tables):
+                try:
+                    backup_before_migration(self._db, self.path, version, SCHEMA,
+                                            structural_change=version == SCHEMA)
+                except UpgradeBackupError as exc:
+                    raise AccountingError(str(exc)) from None
             self._db.executescript("""
                 BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS entries (
@@ -280,12 +332,16 @@ class AccountingStore:
                 CREATE TABLE IF NOT EXISTS sale_state (auction_id INTEGER PRIMARY KEY, body TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS review_resolutions (review_key TEXT PRIMARY KEY, resolution_key TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS legacy_dirty_days (day TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS quarantine (
+                    evidence_hash TEXT PRIMARY KEY, stage TEXT NOT NULL,
+                    record_key TEXT NOT NULL, source TEXT NOT NULL,
+                    reason TEXT NOT NULL, discovered REAL NOT NULL);
                 INSERT OR IGNORE INTO legacy_dirty_days(day)
                     SELECT day FROM dirty_days WHERE (SELECT user_version FROM pragma_user_version)=1;
                 PRAGMA user_version=2;
                 COMMIT;
             """)
-            self.flush_exports()
+            self._recover_exports()
         except BaseException:
             self._db.close()
             raise
@@ -306,7 +362,10 @@ class AccountingStore:
         if row:
             if row[1] != _dump(source):
                 raise AccountingError("同一交易身份的凭证内容发生冲突，原账本已保留")
-            return json.loads(row[0])
+            body = _stored_entry(row[0])
+            if body["key"] != key:
+                raise AccountingError("原账单身份与索引冲突")
+            return body
         return None
 
     def _base(self, key, kind, item_id, quantity, auction_id, now, day):
@@ -322,12 +381,79 @@ class AccountingStore:
                           record["day"], _dump(source), _dump(record)))
         self._db.execute("INSERT OR IGNORE INTO dirty_days(day) VALUES(?)", (record["day"],))
 
+    def _quarantine(self, stage, key, source, error, now):
+        self._quarantine_generation += 1
+        self._observation_cache = None
+        evidence = json.dumps(source, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_raw_sql_value)
+        digest = hashlib.sha256(_dump([stage, key, evidence]).encode("utf-8")).hexdigest()
+        if self._db.execute("SELECT 1 FROM quarantine WHERE evidence_hash=?", (digest,)).fetchone():
+            return
+        encoded = evidence.encode("utf-8")
+        if len(encoded) > QUARANTINE_BYTES:
+            evidence = _dump({"truncated": True, "originalBytes": len(encoded),
+                "sourceHash": hashlib.sha256(encoded).hexdigest(),
+                "prefix": encoded[:max(0, (QUARANTINE_BYTES - 512) // 6)].decode("utf-8", errors="ignore")})
+        if self._db.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0] >= QUARANTINE_LIMIT:
+            self._db.execute("DELETE FROM quarantine WHERE evidence_hash=(SELECT evidence_hash FROM quarantine ORDER BY discovered,rowid LIMIT 1)")
+            self._db.execute("INSERT INTO metadata(key,value) VALUES('quarantineEvicted','1') "
+                             "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+        reason = str(error) if isinstance(error, AccountingError) else "会计记录字段损坏"
+        self._db.execute("INSERT INTO quarantine VALUES(?,?,?,?,?,?)",
+                         (digest, stage, str(key)[:256], evidence, reason[:256], now))
+
+    def _isolated(self, stage, key, source, operation, now):
+        self._db.execute("SAVEPOINT accounting_record")
+        try:
+            result = operation()
+        except RECORD_ERRORS as exc:
+            self._db.execute("ROLLBACK TO accounting_record")
+            self._db.execute("RELEASE accounting_record")
+            self._quarantine(stage, key, source, exc, now)
+            return 0
+        self._db.execute("RELEASE accounting_record")
+        return result
+
+    def warning(self):
+        with self._lock:
+            count = self._db.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0]
+        parts = ["异常会计证据已隔离，策略继续；相关成本或统计待核实"] if count else []
+        if self.export_warning:
+            parts.append(self.export_warning)
+        return "；".join(parts)
+
+    def _recover_exports(self):
+        try:
+            self.flush_exports()
+        except (OSError, *RECORD_ERRORS):
+            # SQLite already committed the authoritative entries. Keep dirty
+            # markers so this derived export can be retried without rebooking.
+            self._observation_cache = None
+            self.export_warning = "账单导出暂不可用，原始账本已保存，待恢复后重试"
+        except BaseException:
+            self._observation_cache = None
+            raise
+        else:
+            self.export_warning = ""
+
     def _basis(self, item_id, rule):
         row = self._db.execute("SELECT total,quantity FROM purchase_basis WHERE item_id=?", (item_id,)).fetchone()
         if row:
-            return int(row[0]), int(row[1]), "actual_weighted"
+            return _integer(int(row[0]), "累计成本"), _integer(int(row[1]), "累计数量", 1), "actual_weighted"
         manual = rule.get("costCopper")
         return (manual, 1, "manual") if manual is not None else (None, None, "unknown")
+
+    @staticmethod
+    def _frozen_cost(row):
+        numerator, denominator, source = row["costNumerator"], row["costDenominator"], row["costSource"]
+        if numerator is None:
+            if denominator is not None or source != "unknown":
+                raise AccountingError("冻结成本字段冲突")
+        else:
+            _integer(numerator, "冻结成本")
+            _integer(denominator, "冻结成本数量", 1)
+            if source not in {"actual_weighted", "manual"}:
+                raise AccountingError("冻结成本来源无效")
+        return (numerator, denominator, source), _integer(row["feeBps"], "冻结费率", 0, 10000)
 
     def _profit(self, row, numerator, denominator, cost_source, fee_bps, actual_fee=None):
         row.update(costNumerator=numerator, costDenominator=denominator, costSource=cost_source,
@@ -349,20 +475,28 @@ class AccountingStore:
             row.update(costCopper=receipt["total"], costSource="actual_purchase",
                        costNumerator=receipt["total"], costDenominator=receipt["qty"])
             prior = self._db.execute("SELECT quantity,total FROM purchase_basis WHERE item_id=?", (row["itemId"],)).fetchone()
-            quantity, total = (int(prior[0]), int(prior[1])) if prior else (0, 0)
-            self._db.execute("INSERT INTO purchase_basis(item_id,quantity,total) VALUES(?,?,?) "
-                             "ON CONFLICT(item_id) DO UPDATE SET quantity=excluded.quantity,total=excluded.total",
-                             (row["itemId"], str(quantity + row["quantity"]), str(total + receipt["total"])))
+            try:
+                quantity, total = ((_integer(int(prior[0]), "累计数量", 1), _integer(int(prior[1]), "累计成本"))
+                                   if prior else (0, 0))
+            except RECORD_ERRORS as exc:
+                self._quarantine("purchase-basis", str(row["itemId"]), {"itemId": row["itemId"], "basis": prior}, exc, now)
+            else:
+                self._db.execute("INSERT INTO purchase_basis(item_id,quantity,total) VALUES(?,?,?) "
+                                 "ON CONFLICT(item_id) DO UPDATE SET quantity=excluded.quantity,total=excluded.total",
+                                 (row["itemId"], str(quantity + row["quantity"]), str(total + receipt["total"])))
         elif kind == "listing":
             row["grossCopper"] = receipt["price"] * receipt["qty"]
             prepared = self._db.execute("SELECT source,body FROM prepared WHERE action_key=?", (key,)).fetchone()
             if prepared:
-                intended = json.loads(prepared[0])
-                if any(intended[name] != receipt[name] for name in ("itemId", "qty", "price", "total")):
-                    raise AccountingError("发布凭证与已冻结成本的交易意图不匹配")
-                frozen = json.loads(prepared[1])
-                basis = (frozen["costNumerator"], frozen["costDenominator"], frozen["costSource"])
-                bps = frozen["feeBps"]
+                try:
+                    intended = json.loads(prepared[0])
+                    if any(intended[name] != receipt[name] for name in ("sourceSession", "actionId", "itemId", "qty", "price", "total")):
+                        raise AccountingError("发布凭证与已冻结成本的交易意图不匹配")
+                    basis, bps = self._frozen_cost(json.loads(prepared[1]))
+                except RECORD_ERRORS as exc:
+                    self._quarantine("listing-cost", key, {"receipt": receipt,
+                        "preparedSource": prepared[0], "preparedBody": prepared[1]}, exc, now)
+                    basis, bps = (None, None, "unknown"), 500
             else:
                 # A receipt replay after restart must not use today's costs for
                 # a historical action whose original settings were not saved.
@@ -374,21 +508,33 @@ class AccountingStore:
 
     def _matching_listing(self, source):
         values = self._db.execute("SELECT body FROM entries WHERE kind='listing' AND auction_id=?", (source["auctionId"],)).fetchall()
-        listing = json.loads(values[0][0]) if len(values) == 1 else None
-        if (listing and listing["itemId"] == source["itemId"] and source["quantity"] <= listing["quantity"]
-                and all(part["totalPrice"] * listing["quantity"] == listing["grossCopper"] * part["quantity"] for part in source["parts"])):
-            return listing
+        if len(values) == 1:
+            try:
+                listing = json.loads(values[0][0])
+                self._frozen_cost(listing)
+                _identity(listing["key"], "发布凭证身份")
+                _integer(listing["quantity"], "发布数量", 1, 10**9)
+                _integer(listing["grossCopper"], "发布总额", 1)
+                if (listing["itemId"] == source["itemId"] and source["quantity"] <= listing["quantity"]
+                        and all(part["totalPrice"] * listing["quantity"] == listing["grossCopper"] * part["quantity"] for part in source["parts"])):
+                    return listing
+            except RECORD_ERRORS as exc:
+                self._quarantine("sale-cost", str(source["auctionId"]),
+                    {"sale": source, "listingBody": values[0][0]}, exc, self._now()[0])
         return None
 
     def _sale_state(self, auction_id):
         value = self._db.execute("SELECT body FROM sale_state WHERE auction_id=?", (auction_id,)).fetchone()
         if value:
-            return json.loads(value[0])
+            state = _json_object(value[0], "累计销售记录")
+            if not isinstance(state.get("row"), dict) or not isinstance(state.get("parts"), list):
+                raise AccountingError("累计销售记录字段无效")
+            return state
         # Version 1 observed a single API row as if it were the entire auction.
         # Never silently repair that interpretation without retained evidence.
         old = self._db.execute("SELECT body,source FROM entries WHERE event_key=?", ("sale:" + str(auction_id),)).fetchone()
         if old:
-            body, source = json.loads(old[0]), json.loads(old[1])
+            body, source = _stored_entry(old[0]), _json_object(old[1], "原已售凭证")
             return {"row": body, "parts": source.get("parts", [source]), "blocked": True, "legacy": True}
         return None
 
@@ -534,65 +680,170 @@ class AccountingStore:
                                                     reviews=[row[0] for row in reviews])
                 self._db.execute("COMMIT")
             except BaseException:
+                self._observation_cache = None
                 self._db.execute("ROLLBACK")
                 raise
             self.flush_exports()
             return written
 
+    @staticmethod
+    def _observation_fingerprint(receipts, owned, snapshot, rules, evicted):
+        if len(rules) > 1024:
+            return None
+        complete = snapshot.get("ownedComplete") is True
+        values = [receipts, complete, owned if complete else None, evicted,
+                  [[item_id, rule] for item_id, rule in sorted(rules.items())]]
+        # Bound work before JSON encoding. Exact types also keep int subclasses
+        # and non-string keys from sharing a fingerprint with valid evidence.
+        remaining = 1_000_000
+        nodes = 65_536
+        stack = [iter(values)]
+        while stack:
+            for value in stack[-1]:
+                remaining -= 1
+                nodes -= 1
+                if nodes < 0:
+                    return None
+                kind = type(value)
+                if kind is str:
+                    remaining -= len(value) * 6
+                elif kind is int:
+                    remaining -= max(1, (value.bit_length() + 2) // 3)
+                elif kind is float:
+                    remaining -= 32
+                elif kind is bool or value is None:
+                    remaining -= 5
+                elif kind is dict or kind is list:
+                    if len(value) > min(remaining, nodes) or len(stack) >= 32:
+                        return None
+                    if kind is dict:
+                        nodes -= len(value)
+                        if nodes < len(value):
+                            return None
+                        for key in value:
+                            if type(key) is not str:
+                                return None
+                            remaining -= 1 + len(key) * 6
+                            if remaining < 0:
+                                return None
+                    stack.append(iter(value.values() if kind is dict else value))
+                    break
+                else:
+                    return None
+                if remaining < 0:
+                    return None
+            else:
+                stack.pop()
+        try:
+            evidence = _dump(values)
+            return hashlib.sha256(evidence.encode("utf-8")).digest()
+        except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError):
+            # Unencodable optional fields must retain the record-level path.
+            return None
+
     def observe(self, snapshot: dict, rules=()) -> int:
-        """Persist one validated batch atomically, then recover daily exports.
+        """Commit usable evidence and quarantine bad records independently.
 
         Receipts are in confirmed order. Only a complete owned-auction query
         supplies sale evidence. Missing/old fields do not fabricate entries.
         """
-        if not isinstance(snapshot, dict):
-            raise AccountingError("会计快照无效")
-        receipts = snapshot.get("receipts", [])
-        owned = snapshot.get("owned", [])
-        if not isinstance(receipts, list) or len(receipts) > 1000 or not isinstance(owned, list) or len(owned) > 10000:
-            raise AccountingError("会计凭证数量无效")
-        rule_map = _rule_map(rules)
-        evicted = _integer(snapshot.get("receiptEvicted", 0), "凭证淘汰数量")
-        groups = _sold_groups(owned) if snapshot.get("ownedComplete") is True else None
+        try:
+            if not isinstance(snapshot, dict):
+                raise AccountingError("会计快照无效")
+            receipts = snapshot.get("receipts", [])
+            owned = snapshot.get("owned", [])
+            if not isinstance(receipts, list) or len(receipts) > 1000 or not isinstance(owned, list) or len(owned) > 10000:
+                raise AccountingError("会计凭证数量无效")
+            rule_map = _rule_map(rules)
+            evicted = _integer(snapshot.get("receiptEvicted", 0), "凭证淘汰数量")
+            fingerprint = self._observation_fingerprint(receipts, owned, snapshot, rule_map, evicted)
+        except BaseException:
+            with self._lock:
+                self._observation_cache = None
+            raise
         with self._lock:
+            previous = self._observation_cache
+            self._observation_cache = None
             now, day = self._now()
             self._db.execute("BEGIN IMMEDIATE")
             try:
-                prior = self._db.execute("SELECT value FROM metadata WHERE key='receiptEvicted'").fetchone()
-                if evicted > (int(prior[0]) if prior else 0):
-                    self._db.execute("INSERT INTO metadata(key,value) VALUES('receiptEvicted',?) "
-                                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(evicted),))
-                written = sum(self._record_receipt(receipt, rule_map, now, day) for receipt in receipts)
-                if groups is not None:
-                    for source in groups.values():
-                        written += self._record_sale(source, rule_map, now, day)
-                    for (body,) in self._db.execute("SELECT body FROM sale_state").fetchall():
-                        state = json.loads(body)
-                        row = state["row"]
-                        if row["auctionId"] in groups:
-                            continue
-                        # Clearing mail can remove sold rows. Preserve the
-                        # cumulative amount, and never reset a baseline to zero.
-                        missing = {"auctionId": row["auctionId"], "itemId": row["itemId"],
-                                   "quantity": 0, "totalPrice": 0, "parts": [], "status": 1}
-                        listing = self._matching_listing(missing)
-                        if listing and row["quantity"] == listing["quantity"]:
-                            state["blocked"] = True
-                            self._save_sale_state(state)
-                        else:
-                            written += self._record_sale(missing, rule_map, now, day)
+                # Read change counters under the write lock. Include schema
+                # changes, which do not advance this connection's total_changes.
+                version = self._db.execute("PRAGMA data_version").fetchone()[0]
+                schema = self._db.execute("PRAGMA schema_version").fetchone()[0]
+                token = (fingerprint, version, schema, self._db.total_changes)
+                quarantine_generation = self._quarantine_generation
+                written = 0
+                if fingerprint is None or token != previous:
+                    prior = self._db.execute("SELECT value FROM metadata WHERE key='receiptEvicted'").fetchone()
+                    try:
+                        prior_evicted = _integer(int(prior[0]), "原凭证淘汰统计") if prior else 0
+                    except RECORD_ERRORS as exc:
+                        self._quarantine("metadata", "receiptEvicted", {"key": "receiptEvicted", "value": prior[0]}, exc, now)
+                    else:
+                        if evicted > prior_evicted:
+                            self._db.execute("INSERT INTO metadata(key,value) VALUES('receiptEvicted',?) "
+                                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(evicted),))
+                    for receipt in receipts:
+                        identity = ([receipt.get(name) for name in ("sourceSession", "actionId", "kind")]
+                                    if isinstance(receipt, dict) else "invalid")
+                        written += self._isolated("receipt", _dump(identity), receipt,
+                            lambda: self._record_receipt(receipt, rule_map, now, day), now)
+                    if snapshot.get("ownedComplete") is True:
+                        groups, present, raw_groups = {}, set(), {}
+                        missing_safe = True
+                        for value in owned:
+                            if isinstance(value, dict) and value.get("status") != 1:
+                                continue
+                            auction = value.get("auctionId") if isinstance(value, dict) else None
+                            if type(auction) is int and 1 <= auction <= MAX_VALUE:
+                                present.add(auction)
+                                raw_groups.setdefault(auction, []).append(value)
+                            else:
+                                missing_safe = False
+                                self._quarantine("owned", "invalid-auction", value,
+                                    AccountingError("已售挂单身份无效"), now)
+                        for auction, values in raw_groups.items():
+                            try:
+                                groups.update(_sold_groups(values))
+                            except RECORD_ERRORS as exc:
+                                self._quarantine("owned", str(auction), values, exc, now)
+                        for source in groups.values():
+                            written += self._isolated("sale", str(source["auctionId"]), source,
+                                lambda: self._record_sale(source, rule_map, now, day), now)
+                        states = self._db.execute("SELECT auction_id,body FROM sale_state").fetchall() if missing_safe else ()
+                        for auction, body in states:
+                            if auction in present:
+                                continue
+                            def observe_missing():
+                                state = json.loads(body)
+                                row = state["row"]
+                                missing = {"auctionId": row["auctionId"], "itemId": row["itemId"],
+                                           "quantity": 0, "totalPrice": 0, "parts": [], "status": 1}
+                                listing = self._matching_listing(missing)
+                                if listing and row["quantity"] == listing["quantity"]:
+                                    state["blocked"] = True
+                                    self._save_sale_state(state)
+                                    return 0
+                                return self._record_sale(missing, rule_map, now, day)
+                            written += self._isolated("missing-sale", str(auction), {"saleState": body}, observe_missing, now)
+                token = ((fingerprint, version, schema, self._db.total_changes)
+                         if fingerprint is not None and quarantine_generation == self._quarantine_generation else None)
                 self._db.execute("COMMIT")
             except BaseException:
+                self._observation_cache = None
                 self._db.execute("ROLLBACK")
                 raise
-            self.flush_exports()
+            self._observation_cache = token
+            self._recover_exports()
             return written
 
     def prepare(self, snapshot: dict, rules=()) -> bool:
         """Freeze a sell cost reference durably BEFORE ARM or the trading key.
 
         Repeat preparation with the same intent returns the original frozen
-        settings. An unmatched changed intent is rejected without overwriting.
+        settings. Conflicting historical costs stay intact and are quarantined;
+        a later confirmed listing uses unknown cost instead of that reference.
         Preparation alone is not a listing, expense, or sale.
         """
         if not isinstance(snapshot, dict):
@@ -612,23 +863,39 @@ class AccountingStore:
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
-                prior = self._db.execute("SELECT source FROM prepared WHERE action_key=?", (key,)).fetchone()
+                now, day = self._now()
+                prior = self._db.execute("SELECT source,body FROM prepared WHERE action_key=?", (key,)).fetchone()
                 if prior:
-                    if prior[0] != _dump(source):
-                        raise AccountingError("相同发布动作的准备意图冲突，已保留原成本")
+                    try:
+                        if prior[0] != _dump(source):
+                            raise AccountingError("相同发布动作的准备意图冲突，已保留原成本")
+                        self._frozen_cost(json.loads(prior[1]))
+                    except RECORD_ERRORS as exc:
+                        self._quarantine("prepare", key, {"intent": source,
+                            "preparedSource": prior[0], "preparedBody": prior[1]}, exc, now)
                     self._db.execute("COMMIT")
                     return False
                 # Never retroactively create a preparation for a receipt that
                 # was already finalized without one.
                 if self._db.execute("SELECT 1 FROM entries WHERE event_key=?", (key,)).fetchone():
-                    raise AccountingError("发布已入账，不能追溯修改成本快照")
-                row = self._base(key, "listing", source["itemId"], source["qty"], 0, *self._now())
+                    self._quarantine("prepare", key, source,
+                        AccountingError("发布已入账，保留原记录，不追溯修改成本快照"), now)
+                    self._db.execute("COMMIT")
+                    return False
+                row = self._base(key, "listing", source["itemId"], source["qty"], 0, now, day)
                 row["grossCopper"] = source["price"] * source["qty"]
-                self._profit(row, *self._basis(row["itemId"], rule), rule.get("feeBps", 500))
+                try:
+                    basis = self._basis(row["itemId"], rule)
+                except RECORD_ERRORS as exc:
+                    original = self._db.execute("SELECT quantity,total FROM purchase_basis WHERE item_id=?", (source["itemId"],)).fetchone()
+                    self._quarantine("prepare-cost", key, {"intent": source, "purchaseBasis": original}, exc, now)
+                    basis = (None, None, "unknown")
+                self._profit(row, *basis, rule.get("feeBps", 500))
                 self._db.execute("INSERT INTO prepared(action_key,source,body) VALUES(?,?,?)", (key, _dump(source), _dump(row)))
                 self._db.execute("COMMIT")
                 return True
             except BaseException:
+                self._observation_cache = None
                 self._db.execute("ROLLBACK")
                 raise
 
@@ -654,6 +921,30 @@ class AccountingStore:
     def summary(self, day=None, item_id=None):
         with self._lock:
             return _summary(self._db, day, item_id)
+
+    def view_revision(self):
+        """An opaque invalidation token for this store's accounting readers.
+
+        Local writes include direct SQL, while only known progress-metadata
+        rows are discounted. Trigger side effects still count. External commits
+        conservatively invalidate through data_version, including external
+        progress-only writes; schema changes also invalidate without row writes.
+        Reading the token never scans entries or writes database state.
+        """
+        with self._lock:
+            version = self._db.execute("PRAGMA data_version").fetchone()[0]
+            schema = self._db.execute("PRAGMA schema_version").fetchone()[0]
+            changes = self._db.total_changes - self._view_progress_changes
+            if any(type(value) is not int or value < 0 for value in (version, schema, changes)):
+                raise AccountingError("账本展示修订无效")
+            return self._view_identity, version, schema, changes
+
+    def _progress_metadata_write(self, statement, parameters):
+        cursor = self._db.execute(statement, parameters)
+        # rowcount excludes trigger/cascade writes; subtracting total_changes
+        # would hide a trigger that changes authoritative accounting evidence.
+        self._view_progress_changes += max(0, cursor.rowcount)
+        return cursor
 
     def rule_progress(self, snapshot: dict, rules=()) -> dict:
         try:
@@ -688,7 +979,7 @@ class AccountingStore:
         try:
             key = self._cancelled_start_key(request)
             with self._lock:
-                self._db.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES(?,?)", (key, request))
+                self._progress_metadata_write("INSERT OR IGNORE INTO metadata(key,value) VALUES(?,?)", (key, request))
             return {}
         except Exception:
             return {"error": "已取消开始请求的统计边界待核实；原成交账本保留"}
@@ -761,8 +1052,8 @@ class AccountingStore:
         return changed
 
     def _save_progress(self, key, state):
-        self._db.execute("INSERT INTO metadata(key,value) VALUES(?,?) "
-                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, _dump(state)))
+        self._progress_metadata_write("INSERT INTO metadata(key,value) VALUES(?,?) "
+                                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, _dump(state)))
 
     def _rule_progress(self, snapshot: dict, rules=()) -> dict:
         """Consume only new confirmed entries until this run's explicit end."""
@@ -798,6 +1089,7 @@ class AccountingStore:
                     self._save_progress(key, state)
                 self._db.execute("COMMIT")
             except BaseException:
+                self._observation_cache = None
                 self._db.execute("ROLLBACK")
                 raise
         result.update(baselineAt=state["baselineAt"], tradeStartId=state["tradeStartId"],
@@ -833,6 +1125,7 @@ class AccountingStore:
                         self._save_progress(key, state)
                     self._db.execute("COMMIT")
                 except BaseException:
+                    self._observation_cache = None
                     self._db.execute("ROLLBACK")
                     raise
             return {"runId": run_id, "tradeStartId": state["tradeStartId"], "tradeEndId": state["endId"],
@@ -840,6 +1133,35 @@ class AccountingStore:
         except Exception:
             return {"runId": run_id, "ended": True, "tradeStartId": None, "tradeEndId": None, "tradePending": trade_pending,
                     "error": "本轮显示统计结束边界待核实；原成交账本保留"}
+
+    def reopen_run_progress(self, run_id, start_request=""):
+        """Resume this run's derived view after an explicit recovery, preserving its baseline."""
+        key = self._progress_key(run_id)
+        cancelled_key = self._cancelled_start_key(start_request) if start_request else None
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                saved = self._db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+                state = self._decode_progress(saved, run_id)
+                if state is not None and state["baselineAt"] is not None:
+                    state.update(ended=False, endId=None, tradePending=False)
+                    end_id = self._db.execute("SELECT COALESCE(MAX(id),0) FROM entries").fetchone()[0]
+                    self._advance_progress(state, end_id)
+                    self._save_progress(key, state)
+                elif saved is not None:
+                    # A stopped run without a usable baseline must acquire a new
+                    # complete observation; never invent its earlier sale count.
+                    self._progress_metadata_write("DELETE FROM metadata WHERE key=?", (key,))
+                if cancelled_key:
+                    cancelled = self._db.execute("SELECT value FROM metadata WHERE key=?", (cancelled_key,)).fetchone()
+                    if cancelled is not None and cancelled[0] != start_request:
+                        raise AccountingError("已结束开始请求的展示标记无效")
+                    self._progress_metadata_write("DELETE FROM metadata WHERE key=?", (cancelled_key,))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._observation_cache = None
+                self._db.execute("ROLLBACK")
+                raise
 
     def entries(self, day=None, item_id=None, limit=200):
         with self._lock:
@@ -867,7 +1189,7 @@ class AccountingStore:
                         temporary = recovered.with_name(recovered.name + ".new")
                         with temporary.open("w", encoding="utf-8", newline="\n") as handle:
                             for row in self._db.execute("SELECT id,body FROM entries WHERE day=? ORDER BY id", (day,)):
-                                body = json.loads(row[1])
+                                body = _stored_entry(row[1])
                                 if body.get("schema", 1) == 1:
                                     handle.write(_dump({"id": row[0], **body}) + "\n")
                             handle.flush()
@@ -879,7 +1201,7 @@ class AccountingStore:
                     temporary = target.with_name(target.name + ".new")
                     with temporary.open("w", encoding="utf-8", newline="\n") as handle:
                         for row in self._db.execute("SELECT id,body FROM entries WHERE day=? ORDER BY id", (day,)):
-                            body = json.loads(row[1])
+                            body = _stored_entry(row[1])
                             if body.get("schema", 1) >= 2:
                                 handle.write(_dump({"id": row[0], **body}) + "\n")
                         handle.flush()
@@ -889,6 +1211,7 @@ class AccountingStore:
                     self._db.execute("DELETE FROM dirty_days WHERE day=?", (day,))
                 self._db.execute("COMMIT")
             except BaseException:
+                self._observation_cache = None
                 self._db.execute("ROLLBACK")
                 raise
 

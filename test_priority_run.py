@@ -69,12 +69,17 @@ setAuctionHouseVisible(false); setAuctionHouseVisible(true)
 assert(DB.run.id == id and runSpent() == 13 and runBought(3371) == 1)
 ''')
 
-    def test_unknown_transaction_cannot_start_new_run(self):
+    def test_unknown_marker_is_archived_before_new_run_without_confirming_it(self):
         self.check_lua(r'''
 beginRun(); local id=DB.run.id
-DB.unknown=true; DB.spent=10
+DB.unknown=true; DB.spent=10; DB.buyCount=2
+counter(3371).bought, counter(3371).sold = 2, 3
 command("WAA1|s|START",true,true)
-assert(DB.run.id == id and runSpent() == 10 and S.error ~= "")
+assert(DB.run.id ~= id and runSpent() == 0 and runBought(3371) == 0 and S.error == "")
+assert(not DB.unknown and not DB.transaction)
+assert(DB.spent == 10 and DB.buyCount == 2 and counter(3371).bought == 2 and counter(3371).sold == 3)
+assert(#DB.failureArchive == 1 and DB.failureArchive[1].status == "unconfirmed")
+assert(DB.failureArchive[1].transaction == nil and not DB.receipts)
 ''')
 
     def test_snapshot_separates_run_from_history(self):
