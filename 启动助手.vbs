@@ -4,7 +4,8 @@ Set appShell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 folder = fso.GetParentFolderName(WScript.ScriptFullName)
 executablePath = fso.BuildPath(folder, "WoWAuctionAssist.exe")
-scriptPath = fso.BuildPath(folder, "desktop.py")
+scriptPath = fso.BuildPath(folder, "main.py")
+If Not fso.FileExists(scriptPath) Then scriptPath = fso.BuildPath(folder, "desktop.py")
 appShell.CurrentDirectory = folder
 ' A source checkout can also contain an older portable bundle.
 ' Never let that executable shadow the updated source beside this launcher.
@@ -28,5 +29,5 @@ If fso.FileExists(executablePath) Then
     On Error GoTo 0
     WScript.Quit 0
 End If
-MsgBox "desktop.py and WoWAuctionAssist.exe are missing.", 16, "WoW Auction Assist"
+MsgBox "main.py and WoWAuctionAssist.exe are missing.", 16, "WoW Auction Assist"
 WScript.Quit 1

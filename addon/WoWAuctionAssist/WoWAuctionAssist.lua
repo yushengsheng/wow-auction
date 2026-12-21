@@ -1,6 +1,6 @@
 local ADDON = ...
 local VERSION = "0.1.0"
-local UI_VERSION = "0.6.14"
+local UI_VERSION = "1.0.7"
 local AH = C_AuctionHouse
 local ARRAY = {}
 local SELL_DURATION_CODES = { [2] = 1, [8] = 2, [24] = 3 }
@@ -10,16 +10,22 @@ local S = {
     seq = 0, eventSeq = 0, actionSeq = 0, events = {}, items = {}, owned = {}, ownedByID = {}, lastResult = {},
     armedActions = {}, armedOrder = {},
     ah = false, running = false, phase = "idle", error = "", notify = "启动默认暂停，请先配置。",
-    scan = 0, nextScan = 0, generation = 0, queryTimes = {},
+    scan = 0, nextScan = 0, generation = 0,
     challenge = "", transportCounter = 0, transportGeneration = 0, receiverNonce = "", receiverReady = false,
     receiverDeadline = 0, receiverOpenedAt = 0, receiverReject = "", uiBusy = false, bindings = {},
     keys = { mode = "unverified", action = "F6", command = "F7", diagnostic = "F8", bootstrapZero = "F9", bootstrapOne = "F10", bootstrapCommit = "F11", stop = "F5", fallback = { action = "F6", command = "F7", diagnostic = "F8", bootstrapZero = "F9", bootstrapOne = "F10", bootstrapCommit = "F11", stop = "F5" } },
     bootstrapNonce = "", bootstrapBuffer = {}, bootstrapActive = false, bootstrapDeadline = 0,
     stopBootstrapBuffer = {}, stopBootstrapActive = false, stopBootstrapDeadline = 0,
-    nameRequests = {}, refreshNeeded = {},
+    lastBootstrapBits = 0, lastStopBits = 0, receiverKeyUpInstalled = false,
+    commitReceiverUps = 0, commitFocusUps = 0, commitBindingUps = 0, commitCloseReleases = 0,
+    nameRequests = {}, refreshNeeded = {}, pickupRetry = {},
     ownedComplete = false,
 }
-local M = { status = "idle", scanId = "", rows = {}, page = 1, lastRequest = nil, revision = 0 }
+local Mail = _G.WAA_Mailbox
+local Merchant = _G.WAA_Merchant
+local Reentry = _G.WAA_Reentry
+local Guardian = _G.WAA_Guardian
+S.inventory = _G.WAA_Inventory
 local telemetryAnchor = { "WAA2_SLOT_BEGIN|" .. S.session, "", 0, "WAA2_SLOT_END|" .. S.session }
 local telemetryAnchorAddress = tostring(telemetryAnchor)
 _G.WAA_TelemetryAnchor = telemetryAnchor
@@ -27,10 +33,11 @@ local DB, panel, statusText, actionButton, exportFrame, exportBox, commandFrame,
 local receiverFrame, receiverBox, bindingOwner
 local startScan, startTargetScan, nextItem, completeScan, planAction, requestOwned, finishOwned, tick, executeAction
 local publishTelemetry, openReceiver, closeReceiver, requestItemNames
-local strategyDecision
+local strategyDecision, itemMetadata
 local setAuctionHouseVisible
 local beginBootstrap, appendBootstrap, finishBootstrap, beginStopBootstrap
 local skipAttempt
+local serialFinish, finishStop, confirmDelta, rememberUnconfirmedSellAuction
 local function epoch() return GetServerTime() end
 local function monotime() return GetTime() end
 local function arr(t) return setmetatable(t or {}, ARRAY) end
@@ -52,12 +59,39 @@ end
 local function whole(value, low, high)
     return type(value) == "number" and value == value and value >= low and value <= high and value == math.floor(value)
 end
-local function json(value)
+-- Adjacent rows usually have identical fields. Reuse their order only after
+-- checking the complete key set, never their values or a previous frame.
+local function objectKeys(value, shape)
+    if shape and shape.keys then
+        local count = 0
+        for key in pairs(value) do
+            if not shape.fields[key] then count = -1; break end
+            count = count + 1
+        end
+        if count == #shape.keys then return shape.keys end
+    end
+    local keys, fields = {}, shape and {}
+    for key in pairs(value) do
+        keys[#keys + 1] = key
+        if fields then
+            if type(key) == "string" then fields[key] = true else fields = nil end
+        end
+    end
+    table.sort(keys)
+    if fields then shape.keys, shape.fields = keys, fields end
+    return keys
+end
+local function json(value, keyCache, shape)
     local kind = type(value)
     if kind == "nil" then return "null" end
     if kind == "boolean" then return value and "true" or "false" end
     if kind == "number" then
         if value ~= value or value == math.huge or value == -math.huge then return "null" end
+        if value == math.floor(value) then
+            -- Keep signed zero and larger exact integers on the floating-point formatter.
+            if value > 0 and value <= 2147483647 then return string.format("%d", value) end
+            if math.abs(value) <= 9007199254740991 then return string.format("%.0f", value) end
+        end
         return tostring(value)
     end
     if kind == "string" then
@@ -67,15 +101,23 @@ local function json(value)
             return string.format("\\u%04x", string.byte(c))
         end) .. '"'
     end
+    keyCache = keyCache or {}
     local parts = {}
     if getmetatable(value) == ARRAY then
-        for i = 1, #value do parts[#parts + 1] = json(value[i]) end
+        local rowShape = #value > 1 and {}
+        for i = 1, #value do parts[i] = json(value[i], keyCache, rowShape) end
         return "[" .. table.concat(parts, ",") .. "]"
     end
-    local keys = {}
-    for key in pairs(value) do keys[#keys + 1] = key end
-    table.sort(keys)
-    for _, key in ipairs(keys) do parts[#parts + 1] = json(tostring(key)) .. ":" .. json(value[key]) end
+    local keys = objectKeys(value, shape)
+    for index, key in ipairs(keys) do
+        local encoded = keyCache[key]
+        if not encoded then
+            local text = type(key) == "string" and key or tostring(key)
+            encoded = keyCache[text] or json(text, keyCache) .. ":"
+            keyCache[text] = encoded
+        end
+        parts[index] = encoded .. json(value[key], keyCache)
+    end
     return "{" .. table.concat(parts, ",") .. "}"
 end
 local function event(kind, id, qty, price, message)
@@ -115,7 +157,7 @@ local function reservedBuyCount()
     end
     return total
 end
-local function committedSpent() return runSpent() + reservedSpent() end
+local function committedSpent() return runSpent() end
 local function validBuyStages(stages)
     if stages == nil then return true end
     if type(stages) ~= "table" or getmetatable(stages) ~= nil then return false end
@@ -140,7 +182,7 @@ local function buyStagesSignature(rule)
     return table.concat(values, ",")
 end
 local function currentBuyStage(rule)
-    local bought, ceiling = runBought(rule.itemId) + reservedBought(rule.itemId), 0
+    local bought, ceiling = runBought(rule.itemId), 0
     for index = 1, 1 + #(rule.buyStages or {}) do
         local stage = index == 1 and rule or rule.buyStages[index - 1]
         ceiling = ceiling + stage.buyCap
@@ -158,29 +200,16 @@ local function syncScanDue()
     if cycle then S.nextScan = monotime() + math.max(0, cycle.nextDue - epoch()) end
 end
 local function pruneUnconfirmedSellCycles()
-    local previous, retained = DB.unconfirmedSellCycles, {}
-    local cycle, receipt = DB.scanCycle, DB.unconfirmedSell
-    if cycle then
-        for index, rule in ipairs(DB.config.rules) do
-            if index > 30 then break end
-            local key = tostring(rule.itemId)
-            if type(previous) == "table" and previous[key] == cycle.id
-                or type(receipt) == "table" and not receipt.released and receipt.status == "unconfirmed" and receipt.kind == "sell"
-                    and receipt.itemId == rule.itemId and receipt.scanCycleId == cycle.id then retained[key] = cycle.id end
-        end
-    end
-    DB.unconfirmedSellCycles = retained
+    DB.unconfirmedSellCycles = {}
 end
 local function ensureScanCycle(advance, restart)
     local cycle = DB.scanCycle
-    if cycle and (not whole(cycle.id, 1, 9007199254740991) or not whole(cycle.delay, 30, 86400)
+    if cycle and (not whole(cycle.id, 1, 9007199254740991) or not whole(cycle.delay, 0, 86400)
         or not whole(cycle.nextDue, 1, 9007199254740991) or type(cycle.completed) ~= "boolean") then
         error("持久查价周期不完整，禁止创建替代周期。")
     end
-    if not cycle or restart or advance and epoch() >= cycle.nextDue then
-        local low, high = DB.config.interval, DB.config.interval_max or DB.config.interval
-        if not whole(low, 30, 86400) or not whole(high, low, 86400) then error("随机查价范围不合法。") end
-        local delay = low == high and low or math.random(low, high)
+    if not cycle or restart or advance and cycle.completed then
+        local delay = 0 -- Cycles represent complete rule passes, independent of movement.
         local nextId = cycle and cycle.id + 1 or 1
         local legacy = not cycle and DB.strategyPostAt
         cycle = { id = nextId, delay = delay, nextDue = epoch() + delay, completed = false }
@@ -190,7 +219,6 @@ local function ensureScanCycle(advance, restart)
         if legacy then
             for id in pairs(legacy) do DB.strategyPostCycle[id] = nextId end
         end
-        S.readRecoveryCount, S.readDeferredUntil, S.readRetryAt = 0, nil, nil
     end
     pruneUnconfirmedSellCycles()
     syncScanDue()
@@ -207,6 +235,7 @@ local function validRun(run, spent, buyCount, boughtHigh)
     return true
 end
 local function beginRun(request)
+    S.pickupWait, S.pickupRetry = nil, {}
     local baseline = {}
     for id, counts in pairs(DB.counts) do baseline[id] = counts.bought or 0 end
     DB.runNumber = (tonumber(DB.runNumber) or 0) + 1
@@ -249,49 +278,7 @@ local function clearPending()
     if S.pending then resultFor(S.pending.actionId, "not_sent") end
     S.pending, S.armed, S.closedActionId = nil, nil, nil
 end
-function M.active()
-    return M.status == "queued" or M.status == "scanning" or M.status == "complete"
-end
-function M.busy()
-    return M.active() and not M.queryReleased
-end
-function M.allowAction()
-    return not M.busy() or M.status == "queued" and S.pending and S.pending.kind == "confirm"
-end
-function M.retryAfter()
-    local remaining = M.lastRequest and 900 - (monotime() - M.lastRequest) or 0
-    if DB and whole(DB.marketLastRequestAt, 1, epoch()) then
-        remaining = math.max(remaining, 900 - math.max(0, epoch() - DB.marketLastRequestAt))
-    end
-    return math.max(0, math.ceil(remaining))
-end
-function M.noteRequest()
-    M.lastRequest = monotime()
-    if DB then DB.marketLastRequestAt = epoch() end
-end
-function M.safe(value)
-    if type(issecretvalue) == "function" and issecretvalue(value) then return nil end
-    return value
-end
-function M.restoreHelper()
-    if M.resumeNeeded and S.running and not S.automationStopped then
-        for _, rule in ipairs(DB.config.rules) do invalidateMarket(item(rule.itemId), not rule.enabled) end
-        S.ownedComplete, S.readResume = false, true
-        M.recheck = true
-        S.notify = "全市场采集已释放，正在重新核实助手行情后继续原轮次。"
-    end
-    M.resumeNeeded = nil
-end
-function M.release(status, message)
-    if M.busy() then M.restoreHelper() end
-    M.status, M.error, M.work, M.requested, M.scheduled = status, message or "", nil, false, nil
-    M.metadata, M.loadQueue, M.loadTimes = nil, nil, nil
-    M.readStage, M.queryReleased = "idle", false
-    M.revision = M.revision + 1
-    M.leaseUntil = nil
-    M.rows, M.page, M.resumeNeeded = {}, 1, nil
-end
-function M.probe(fn, argument)
+function S.probe(fn, argument)
     if type(fn) ~= "function" then return nil, false, "missing" end
     local ok, value
     if argument == nil then ok, value = pcall(fn) else ok, value = pcall(fn, argument) end
@@ -303,420 +290,53 @@ function M.probe(fn, argument)
     end
     return value, true, type(value)
 end
-function M.foreverClient()
-    if type(GetBuildInfo) ~= "function" then return false, false, "missing" end
-    local ok, version, _, _, interface = pcall(GetBuildInfo)
-    if not ok then return false, true, "error" end
-    local safeVersion, safeInterface = M.probe(function() return version end), M.probe(function() return interface end)
-    return type(safeVersion) == "string" and safeVersion:match("^1%.60%.%d+") ~= nil and safeInterface == 16001,
-        true, type(safeVersion)
+function S.restoreMarketReads()
+    if not S.running or S.automationStopped then return end
+    for _, rule in ipairs(DB.config.rules) do S.refreshNeeded[rule.itemId] = true end
+    S.ownedComplete, S.readResume, S.marketRecheck = false, true, true
+    S.notify = "全市场采集已释放，正在重新核实助手行情后继续原轮次。"
 end
-function M.scope()
-    local d = { version = 1, realmReady = false, identityReady = false, factionReady = false, mapReady = false, scopeReady = false,
-        reason = "realm_unavailable", chosenSources = { realm = "none", faction = "unknown", map = "none" } }
-    M.scopeInfo = d
-    local realm, normalized, selected, realmId, cvarRealm, faction, mapId, zone, subzone, region, gameMode
-    realm, d.realmApi, d.realmType = M.probe(GetRealmName)
-    normalized, d.normalizedRealmApi, d.normalizedRealmType = M.probe(GetNormalizedRealmName)
-    selected, d.selectedRealmApi, d.selectedRealmType = M.probe(SelectedRealmName)
-    realmId, d.realmIdApi, d.realmIdType = M.probe(GetRealmID)
-    cvarRealm, d.cvarRealmApi, d.cvarRealmType = M.probe(C_CVar and C_CVar.GetCVar or GetCVar, "realmName")
-    region, d.regionApi, d.regionType = M.probe(GetCurrentRegion)
-    gameMode, d.gameModeApi, d.gameModeType = M.probe(C_GameRules and C_GameRules.GetCurrentGameModeRecordID)
-    d.selectedRealmReady = type(selected) == "string" and selected ~= "" and #selected <= 256
-    d.realmIdReady = whole(realmId, 1, 1000000000)
-    d.cvarRealmReady = type(cvarRealm) == "string" and cvarRealm ~= "" and #cvarRealm <= 256
-    d.regionReady = whole(region, 1, 100)
-    d.gameModeReady = whole(gameMode, 1, 1000000)
-    d.foreverClient, d.clientApi, d.clientType = M.foreverClient()
-    faction, d.factionApi, d.factionType = M.probe(UnitFactionGroup, "player")
-    mapId, d.mapApi, d.mapType = M.probe(C_Map and C_Map.GetBestMapForUnit, "player")
-    zone, d.zoneApi, d.zoneType = M.probe(GetRealZoneText)
-    subzone, d.subzoneApi, d.subzoneType = M.probe(GetSubZoneText)
-    d.factionReady = faction == "Horde" or faction == "Alliance" or faction == "Neutral"
-    if d.factionReady then d.chosenSources.faction = "unit_faction_group" else faction = "unknown" end
-    d.mapReady = whole(mapId, 1, 1000000)
-    if d.mapReady then d.chosenSources.map = "best_map_for_unit" else mapId = 0 end
-    if type(realm) == "string" and realm ~= "" and #realm <= 256 then
-        d.realmReady, d.chosenSources.realm = true, "get_realm_name"
-    elseif type(normalized) == "string" and normalized ~= "" and #normalized <= 240 then
-        realm = "normalized:" .. normalized
-        d.realmReady, d.chosenSources.realm = true, "normalized_realm_name"
-    end
-    if d.foreverClient then
-        -- Forever's public identity is its region and ruleset, not a physical realm/layer.
-        d.chosenSources.realm = "forever_region_game_mode"
-        d.reason = d.regionReady and "game_mode_unavailable" or "region_unavailable"
-        if not d.regionReady or not d.gameModeReady then return nil end
-        realm = "forever:region:" .. region .. ":gameMode:" .. gameMode
-        d.identityReady = true
-    else d.identityReady = d.realmReady end
-    if not d.identityReady then return nil end
-    d.reason = "location_unavailable"
-    if zone == nil then zone = "" end
-    if subzone == nil then subzone = "" end
-    if type(zone) ~= "string" or type(subzone) ~= "string" or #zone > 256 or #subzone > 256 then return nil end
-    if mapId == 0 and zone == "" and subzone == "" then return nil end
-    -- Only city maps identify a faction house. Other locations stay isolated as unknown.
-    local cities = { [84] = "Alliance", [85] = "Horde", [87] = "Alliance", [88] = "Horde", [89] = "Alliance", [90] = "Horde" }
-    local factionHouse = cities[mapId] == faction
-    local scope = factionHouse and "faction" or "unknown:" .. mapId .. ":" .. zone .. ":" .. subzone
-    local key = realm .. "|" .. faction .. "|" .. scope
-    local identityLabel = d.foreverClient and "无限 · 地区 " .. region .. " · 规则集 " .. gameMode or realm
-    local label = identityLabel .. " · " .. faction .. " · " .. (factionHouse and "阵营拍卖行" or "未识别市场（独立记录）")
-        .. " · " .. zone .. (subzone ~= "" and "/" .. subzone or "") .. " [" .. mapId .. "]"
-    d.reason = "scope_too_long"
-    if #key > 512 or #label > 512 then return nil end
-    d.scopeReady, d.reason = true, "ready"
-    return key, label
-end
-function M.scopeDiagnostic()
-    local ok = pcall(M.scope)
-    if not ok then
-        return { version = 1, realmReady = false, identityReady = false, factionReady = false, mapReady = false, scopeReady = false,
-            reason = "probe_error", chosenSources = { realm = "none", faction = "unknown", map = "none" } }
-    end
-    return M.scopeInfo
-end
-function M.scopeError()
-    local reason = M.scopeInfo and M.scopeInfo.reason
-    if reason == "region_unavailable" then return "游戏地区信息尚未就绪，未开始全市场采集。" end
-    if reason == "game_mode_unavailable" then return "当前规则集信息尚未就绪，未开始全市场采集。" end
-    if reason == "location_unavailable" then return "拍卖地点无法识别，未采集混合市场。" end
-    if reason == "scope_too_long" then return "市场身份或拍卖地点信息超过上限，未开始采集。" end
-    return "客户端未提供可靠的市场身份，未开始全市场采集。"
-end
-function M.snapshot()
-    local rows = arr()
-    if M.status == "complete" then
-        for i = (M.page - 1) * 256 + 1, math.min(M.page * 256, #M.rows) do rows[#rows + 1] = M.rows[i] end
-    end
-    return { version = 1, status = M.status, scanId = M.scanId, marketKey = M.marketKey or "", marketLabel = M.marketLabel or "",
-        observedAt = M.observedAt or 0, itemCount = M.itemCount or 0, rowCount = M.rowCount or 0,
-        page = M.page, pageCount = M.status == "complete" and math.max(1, math.ceil(#M.rows / 256)) or 0,
-        retryAfter = M.retryAfter(),
-        processedRows = M.processedRows or 0, missingRows = M.missingRows or 0, loadRequests = M.loadRequests or 0,
-        priceMissing = M.missingRows or 0, metadataMissing = M.metadataMissing or 0,
-        nameMissing = M.nameMissing or 0,
-        queryReleased = M.queryReleased == true,
-        readStage = M.readStage or "idle",
-        error = M.error or "", items = rows }
-end
-function M.start(request)
-    if M.active() then
-        if M.scanId == request then return true end
-        return false
-    end
-    M.scanId, M.rows, M.page, M.error = request, {}, 1, ""
-    M.queryReleased = false
-    M.marketKey, M.marketLabel, M.observedAt, M.itemCount, M.rowCount = "", "", 0, 0, 0
-    M.processedRows, M.missingRows, M.loadRequests, M.readStage = 0, 0, 0, "idle"
-    M.metadataMissing, M.lastProgress, M.highIndex, M.highResolved = 0, monotime(), 0, 0
-    M.nameMissing = 0
-    M.firstDataDeadline, M.sawData = monotime() + 180, false
-    M.metadata, M.loadQueue, M.loadTimes = {}, {}, {}
-    M.metadataCount, M.loadHead, M.loadTail = 0, 1, 0
-    if DB.run and DB.run.runPaused then M.status, M.error = "error", "本轮已暂停，请先继续后再采集。"; return true end
-    if not S.ah then M.status, M.error = "error", "请先打开拍卖行。"; return true end
-    if type(AH.ReplicateItems) ~= "function" or type(AH.GetNumReplicateItems) ~= "function"
-        or type(AH.GetReplicateItemInfo) ~= "function" then
-        M.status, M.error = "error", "客户端未提供全市场采集接口。"; return true
-    end
-    if not M.replicateHookInstalled then
-        M.status, M.error = "error", "全市场请求监测未安装，无法安全区分采集世代。"; return true
-    end
-    if M.retryAfter() > 0 then
-        M.status, M.error = "cooldown", "全市场接口冷却中，请等待后重试。"; return true
-    end
-    M.status, M.deadline, M.leaseUntil = "queued", monotime() + 600, monotime() + 600
-    M.readStage = "waiting"
-    M.resumeNeeded = S.running and not S.automationStopped
-    M.requested, M.work, M.quietUntil, M.scheduled = false, nil, nil, nil
-    M.revision = M.revision + 1
-    if S.pending and S.pending.kind ~= "confirm" then clearPending() end
-    return true
-end
-function M.externalReplicate()
-    if M.ownQuery then return end
-    M.noteRequest()
-    if M.busy() then M.release("cancelled", "其他插件开始了全市场采集，本次结果已取消。") end
-end
-function M.updated()
-    if M.status ~= "scanning" or not M.requested or not S.ah then return end
-    -- GetReplicateItemInfo can emit the same event as individual details are cached.
-    -- ReplicateItems requests own the generation; details cannot start a new list.
-    if not M.quietUntil then M.quietUntil = monotime() + 2 end
-end
-function M.milliseconds()
-    if type(debugprofilestop) == "function" then return debugprofilestop() end
-    if type(GetTimePreciseSec) == "function" then return GetTimePreciseSec() * 1000 end
-    return monotime() * 1000
-end
-function M.hasName(name)
-    return type(name) == "string" and name ~= "" and #name <= 512
-end
-function M.queueMetadata(id, now, priceRequired)
-    if not whole(id, 1, 2147483647) then return end
-    local state = M.metadata[id]
-    if not state then
-        if M.metadataCount >= 100000 then M.release("error", "待加载物品超过10万项上限，未保存部分结果。"); return end
-        state = { attempts = 0, nextAt = 0 }
-        M.metadata[id], M.metadataCount = state, M.metadataCount + 1
-    end
-    if priceRequired then state.priceRequired = true end
-    if state.queued or state.attempts >= 3 or now < state.nextAt then return end
-    state.queued = true
-    M.loadTail = M.loadTail + 1
-    M.loadQueue[M.loadTail] = id
-end
-function M.loadMetadata(now, started)
-    if M.status ~= "scanning" or (not M.queryReleased and not S.ah) or now >= M.deadline
-        or not (C_Item and type(C_Item.RequestLoadItemDataByID) == "function") then return end
-    if M.queryReleased and M.work and now >= M.work.nameDeadline then return end
-    while M.loadTimes[1] and now - M.loadTimes[1] >= 1 do table.remove(M.loadTimes, 1) end
-    local sent = 0
-    for _ = 1, 1000 do
-        if sent >= 20 or #M.loadTimes >= 100 or M.loadHead > M.loadTail or M.milliseconds() - started >= 10 then return end
-        local id = M.loadQueue[M.loadHead]
-        M.loadQueue[M.loadHead], M.loadHead = nil, M.loadHead + 1
-        local state = M.metadata[id]
-        state.queued = false
-        local cachedName = M.probe(C_Item.GetItemNameByID, id)
-        if state.priceRequired or not state.nameKnown and not M.hasName(cachedName) then
-            state.attempts, state.nextAt = state.attempts + 1, now + 2
-            M.loadRequests, sent = M.loadRequests + 1, sent + 1
-            M.loadTimes[#M.loadTimes + 1] = now
-            pcall(C_Item.RequestLoadItemDataByID, id)
-        else state.nameKnown = true end
-        if M.status ~= "scanning" then return end
-    end
-end
-function M.readRow(w, index, now)
-    local name, _, count, _, _, _, _, _, _, buyout, _, _, _, _, _, saleStatus, id, hasAll = AH.GetReplicateItemInfo(index)
-    if M.work ~= w then return nil end
-    name, count, buyout, id, hasAll, saleStatus = M.safe(name), M.safe(count), M.safe(buyout), M.safe(id), M.safe(hasAll), M.safe(saleStatus)
-    if not M.hasName(name) then name = M.probe(C_Item and C_Item.GetItemNameByID, id) end
-    local priceRequired = id == nil or count == nil or buyout == nil or saleStatus == nil
-    if priceRequired or not M.hasName(name) then M.queueMetadata(id, now, priceRequired) end
-    if M.hasName(name) and M.metadata[id] then M.metadata[id].nameKnown = true end
-    if priceRequired then return false end
-    if not whole(id, 1, 2147483647) or not whole(count, 1, 1000000000) or not whole(buyout, 0, 1000000000000000)
-        or not whole(saleStatus, 0, 1) then
-        M.release("error", "接口包含无效物品或价量数据，未保存部分结果。"); return nil
-    end
-    if hasAll ~= true then w.metadataMissing = w.metadataMissing + 1 end
-    if saleStatus == 1 then w.soldRows = w.soldRows + 1
-    elseif buyout == 0 then w.bidRows = w.bidRows + 1
-    else w.sellRows = w.sellRows + 1 end
-    if buyout > 0 and saleStatus == 0 then
-        local price, row = buyout / count, w.acc[id]
-        if not row then
-            if #w.ids >= 100000 then M.release("error", "聚合物品超过10万项上限，未保存部分结果。"); return nil end
-            row = { itemId = id, name = "", price = price }
-            w.acc[id] = row
-            local pos = #w.ids + 1
-            while pos > 1 do
-                local parent = math.floor(pos / 2)
-                if w.ids[parent] <= id then break end
-                w.ids[pos], pos = w.ids[parent], parent
-            end
-            w.ids[pos] = id
-        elseif price < row.price then row.price = price end
-        if type(name) == "string" and name ~= "" and #name <= 512 then row.name = name end
-    end
-    return true
-end
-function M.finish(w, now)
-    if M.work ~= w or w.revision ~= M.revision or not w.priceComplete or not M.queryReleased then return end
-    M.rows, M.itemCount, M.rowCount, M.page, M.work = w.result, #w.result, w.n, 1, nil
-    M.processedRows, M.missingRows, M.readStage = w.n, 0, "complete"
-    M.metadata, M.loadQueue, M.loadTimes = nil, nil, nil
-    M.status, M.requested, M.leaseUntil = "complete", false, now + 300
-end
-function M.finishNames(w, now, started)
-    M.readStage = "loading"
-    if now >= w.nameDeadline then M.finish(w, now); return end
-    if w.waitUntil and now < w.waitUntil then return end
-    for _ = 1, 1000 do
-        if w.nameCursor > #w.names or M.milliseconds() - started >= 10 then break end
-        local index = w.names[w.nameCursor]
-        local row = w.result[index]
-        local state = M.metadata[row.itemId]
-        if w.firstNamesPass and state then state.queued, state.priceRequired = false, false end
-        local name = M.probe(C_Item.GetItemNameByID, row.itemId)
-        if M.hasName(name) then
-            row.name = name
-            M.nameMissing = M.nameMissing - 1
-            if state then state.nameKnown = true end
-        else
-            w.nextNames[#w.nextNames + 1] = index
-            M.queueMetadata(row.itemId, now, false)
-        end
-        w.nameCursor = w.nameCursor + 1
-    end
-    if w.nameCursor <= #w.names then return end
-    if #w.nextNames == 0 then M.finish(w, now); return end
-    w.names, w.nextNames, w.nameCursor, w.firstNamesPass, w.waitUntil = w.nextNames, {}, 1, false, now + 0.25
-end
-function M.step(started)
-    local now = monotime()
-    if not M.active() then return end
-    if M.queryReleased then
-        if M.work and M.work.phase == "naming" then M.finishNames(M.work, now, started)
-        elseif now >= (M.leaseUntil or 0) then M.release("cancelled", "采集租约到期，快照已释放。") end
-        return
-    end
-    if not S.ah then M.release("cancelled", "拍卖行关闭，采集已取消。"); return end
-    if now >= (M.leaseUntil or 0) then M.release("cancelled", "采集租约到期，助手已释放。"); return end
-    if M.status == "complete" then return end
-    if now >= M.deadline then M.release("error", "全市场采集超过600秒上限，原历史保留。"); return end
-    if not M.sawData and now >= M.firstDataDeadline then M.release("error", "180秒内未收到可用拍卖列表，原历史保留。"); return end
-    if M.sawData and now - M.lastProgress >= 60 then M.release("error", "价格读取60秒无有效进展，原历史保留。"); return end
-    if M.status == "queued" then
-        if DB.transaction or DB.unknown or S.verify or S.op or S.send or S.pending and S.pending.kind == "confirm" then return end
-        S.scanActive, S.rescan = false, false
+local Market = _G.WAA_AuctionMarket.new(AH, {
+    database = function() return DB end,
+    isOpen = function() return S.ah end,
+    queued = function()
+        local running = S.running and not S.automationStopped
+        S.pickupWait = nil
+        if S.pending and S.pending.kind ~= "confirm" then clearPending() end
+        return running
+    end,
+    acquire = function()
+        if DB.transaction or DB.unknown or S.verify or S.op or S.send or S.pending and S.pending.kind == "confirm" then return false end
+        S.scanActive = false
         if S.pending then clearPending() end
-        if now < (S.manualUntil or 0) or type(InCombatLockdown) == "function" and InCombatLockdown()
-            or type(UnitAffectingCombat) == "function" and UnitAffectingCombat("player") then return end
-        if type(AH.IsThrottledMessageSystemReady) == "function" and AH.IsThrottledMessageSystemReady() ~= true then return end
-        local key, label = M.scope()
-        if not key then M.release("error", M.scopeError()); return end
-        M.marketKey, M.marketLabel = key, label
-        M.status, M.requested, M.observedAt = "scanning", true, epoch()
-        M.noteRequest()
-        M.ownQuery = true
-        local ok = pcall(AH.ReplicateItems)
-        M.ownQuery = false
-        if not ok then M.release("error", "全市场接口请求失败，请等待冷却后重试。") end
-        return
-    end
-    local key = M.scope()
-    if not key then M.release("cancelled", M.scopeError()); return end
-    if key ~= M.marketKey then M.release("cancelled", "拍卖市场身份或地点已改变，采集已取消。"); return end
-    if not M.quietUntil or not M.work and now < M.quietUntil then return end
-    local n = M.safe(AH.GetNumReplicateItems())
-    if not whole(n, 0, 2000000) then M.release("error", "接口列表行数无效或超过200万行上限。"); return end
-    if M.work and M.work.n ~= n then
-        M.work, M.processedRows, M.missingRows, M.metadataMissing = nil, 0, 0, 0
-    end
-    if n == 0 then M.rowCount = 0; return end
-    if not M.sawData then M.sawData, M.lastProgress = true, now end
-    M.rowCount = n
-    if not M.work or M.work.n ~= n then
-        M.work = { n = n, index = 0, acc = {}, ids = {}, revision = M.revision, pending = {}, nextPending = {},
-            cursor = 1, phase = "reading", resolved = 0, missing = 0, metadataMissing = 0,
-            sellRows = 0, bidRows = 0, soldRows = 0 }
-        M.processedRows, M.missingRows = 0, 0
-    end
-    local w = M.work
-    if w.phase == "building" and w.dirty then M.work = nil; return end
-    M.readStage = w.phase == "loading" and "loading" or "reading"
-    if w.waitUntil and now < w.waitUntil then return end
-    local beforeIndex, beforeResolved = w.index, w.resolved
-    local visited = 0
-    while visited < 1000 and M.milliseconds() - started < 10 and w.phase ~= "building" do
-        local index = w.phase == "reading" and w.index or w.pending[w.cursor]
-        if index == nil or w.phase == "reading" and w.index >= n then break end
-        local ready = M.readRow(w, index, now)
-        if M.work ~= w then return end
-        if w.phase == "reading" then
-            w.index = w.index + 1
-            if not ready then w.pending[#w.pending + 1], w.missing = index, w.missing + 1 end
-        else
-            w.cursor = w.cursor + 1
-            if not ready then w.nextPending[#w.nextPending + 1] = index else w.missing = w.missing - 1 end
-        end
-        if ready then w.resolved = w.resolved + 1 end
-        visited = visited + 1
-    end
-    M.processedRows, M.missingRows = w.resolved, w.missing
-    M.metadataMissing = w.metadataMissing
-    if w.index > beforeIndex or w.resolved > beforeResolved then
-        M.highIndex, M.highResolved, M.lastProgress = math.max(M.highIndex, w.index), math.max(M.highResolved, w.resolved), now
-    end
-    if w.phase == "reading" then
-        if w.index < n then return end
-        if #w.pending > 0 then w.phase, M.readStage = "loading", "loading"; return end
-    elseif w.phase == "loading" then
-        if w.cursor <= #w.pending then return end
-        if #w.nextPending > 0 then
-            w.pending, w.nextPending, w.cursor, w.waitUntil = w.nextPending, {}, 1, now + 0.5
-            return
-        end
-    end
-    if w.dirty or w.revision ~= M.revision then M.work = nil; return end
-    if w.resolved ~= n or w.missing ~= 0 or w.sellRows + w.bidRows + w.soldRows ~= n then return end
-    if now < M.quietUntil then return end
-    if M.safe(AH.GetNumReplicateItems()) ~= n then M.work, M.quietUntil = nil, now + 2; return end
-    if w.phase ~= "building" then w.phase, w.result, w.names = "building", {}, {} end
-    for _ = 1, 1000 do
-        if #w.ids == 0 or M.milliseconds() - started >= 10 then break end
-        local id, last = w.ids[1], table.remove(w.ids)
-        local source = w.acc[id]
-        w.result[#w.result + 1] = { itemId = source.itemId, name = source.name, price = source.price }
-        if not M.hasName(source.name) then w.names[#w.names + 1] = #w.result end
-        if #w.ids > 0 then
-            local pos = 1
-            while pos * 2 <= #w.ids do
-                local child = pos * 2
-                if child + 1 <= #w.ids and w.ids[child + 1] < w.ids[child] then child = child + 1 end
-                if last <= w.ids[child] then break end
-                w.ids[pos], pos = w.ids[child], child
-            end
-            w.ids[pos] = last
-        end
-    end
-    if #w.ids > 0 then return end
-    local finalCount = M.safe(AH.GetNumReplicateItems())
-    if w.dirty or w.revision ~= M.revision or finalCount ~= n then M.work = nil; return end
-    w.priceComplete = true
-    w.acc, w.ids, w.pending, w.nextPending = nil, nil, nil, nil
-    M.itemCount = #w.result
-    M.queryReleased, M.requested = true, false
-    M.restoreHelper()
-    M.nameMissing = #w.names
-    if #w.names == 0 or not (C_Item and type(C_Item.GetItemNameByID) == "function"
-        and type(C_Item.RequestLoadItemDataByID) == "function") then M.finish(w, now); return end
-    M.loadQueue, M.loadHead, M.loadTail = {}, 1, 0
-    w.phase, w.nameDeadline, w.nameCursor = "naming", math.min(now + 30, M.deadline), 1
-    w.nextNames, w.firstNamesPass, w.waitUntil = {}, true, nil
-    M.finishNames(w, now, started)
-end
-function M.tick()
-    local started = M.milliseconds()
-    local ok = pcall(function()
-        M.loadMetadata(monotime(), started)
-        M.step(started)
-    end)
-    if not ok then M.ownQuery = false; M.release("error", "全市场数据读取异常，原历史保留。") end
-    if M.status == "scanning" and M.work and not M.scheduled and not (M.work.waitUntil and monotime() < M.work.waitUntil)
-        and C_Timer and type(C_Timer.After) == "function" then
-        local token = { revision = M.revision }
-        M.scheduled = token
-        C_Timer.After(0, function()
-            if M.scheduled ~= token then return end
-            M.scheduled = nil
-            if M.status == "scanning" and M.revision == token.revision then M.tick() end
-        end)
-    end
+        return true
+    end,
+    resume = S.restoreMarketReads,
+}, whole, integer, S.probe, arr)
+function S.marketAllowsAction()
+    return Market.allowsAssistantWork(S.pending and S.pending.kind == "confirm")
 end
 local function ruleByID(id)
     for _, rule in ipairs(DB.config.rules) do if rule.itemId == id then return rule end end
 end
 local function setPending(p)
+    p.ownedRevision = item(p.itemId).ownedRevision or 0
     if p.kind == "sell" and p.sellDuration == nil then
         local rule = ruleByID(p.itemId)
         p.sellDuration = rule and rule.sellDuration or DEFAULT_SELL_DURATION
     end
-    S.actionSeq = S.actionSeq + 1
-    p.actionId = tostring(S.actionSeq)
+    local serial = tonumber(DB.actionNumber) or 0
+    for _, old in ipairs(DB.anomalies or {}) do serial = math.max(serial, tonumber(old.actionId) or 0) end
+    for _, old in ipairs(DB.receipts or {}) do serial = math.max(serial, tonumber(old.actionId) or 0) end
+    if not whole(serial, 0, 9007199254740990) then error("交易动作编号无效，原记录保留。") end
+    DB.actionNumber = serial + 1
+    S.actionSeq, p.actionId = DB.actionNumber, string.format("%.0f", DB.actionNumber)
     S.pending, S.armed, S.closedActionId, S.cancelledReadActionId = p, nil, nil, nil
 end
 local function fail(message, unknown)
-    if M.active() then M.release("cancelled", "助手错误停止，采集已取消。") end
+    S.readTiming, S.pickupWait = nil, nil
+    Market.cancel("助手错误停止，采集已取消。")
     if not DB.transaction then
-        local failedId = S.pending and S.pending.itemId or S.op and (S.op.id or S.op.intent and S.op.intent.itemId)
-        if failedId then DB.scheduleAfter = failedId end
         if S.pending then resultFor(S.pending.actionId, "not_sent")
         elseif S.op and S.op.kind == "quote" then resultFor(S.op.intent.actionId, "not_sent") end
     end
@@ -732,19 +352,6 @@ local function cancelOwnQuote()
     if (S.op and S.op.kind == "quote" or S.pending and S.pending.kind == "confirm")
         and type(AH.CancelCommoditiesPurchase) == "function" then pcall(AH.CancelCommoditiesPurchase) end
 end
-local function deferItem(id)
-    if not id then return end
-    S.attemptFailures, S.attemptAfter = S.attemptFailures or {}, S.attemptAfter or {}
-    local failures = math.min(5, (S.attemptFailures[id] or 0) + 1)
-    S.attemptFailures[id] = failures
-    local retryAt = monotime() + math.min(30, 2 ^ failures)
-    S.attemptAfter[id] = retryAt
-    S.attemptRetryAt = math.min(S.attemptRetryAt or retryAt, retryAt)
-    DB.scheduleAfter = id
-end
-local function itemReady(id)
-    return monotime() >= (S.attemptAfter and S.attemptAfter[id] or 0)
-end
 local function archiveFailure(tx, status, message)
     if DB.failureArchive ~= nil and type(DB.failureArchive) ~= "table" then error("单次失败归档损坏，原记录已保留。") end
     DB.failureArchive = DB.failureArchive or {}
@@ -757,22 +364,58 @@ local function archiveFailure(tx, status, message)
         sourceSession = tx and tx.sourceSession or S.session, actionId = tx and tx.actionId or "",
         kind = tx and tx.kind or "read", itemId = tx and tx.itemId or 0, transaction = tx }
 end
+function S.recordAnomaly(tx, message)
+    if type(DB.anomalies) ~= "table" then
+        if DB.anomalies ~= nil then error("异常订单存储损坏，原交易保留。") end
+        DB.anomalies = {}
+    end
+    if type(tx.sourceSession) ~= "string" or tx.sourceSession == "" then tx.sourceSession = S.session end
+    if type(tx.actionId) ~= "string" or not tx.actionId:match("^%d+$") then
+        DB.actionNumber = (tonumber(DB.actionNumber) or 0) + 1
+        tx.actionId = string.format("%.0f", DB.actionNumber)
+        tx.legacyIdentityMissing = true
+    end
+    for _, old in ipairs(DB.anomalies) do
+        if old.sourceSession == tx.sourceSession and old.actionId == tx.actionId then return end
+    end
+    -- SavedVariables is assigned before releasing the active transaction. Never reserve its budget.
+    DB.anomalies[#DB.anomalies + 1] = { sourceSession = tx.sourceSession or S.session,
+        actionId = tx.actionId or "", itemId = tx.itemId, itemName = item(tx.itemId).name,
+        kind = tx.kind, qty = tx.qty, price = tx.price or 0, total = tx.total or 0,
+        depositCopper = tx.depositCopper or 0, at = tx.at or epoch(), runId = tx.runId or "",
+        reason = message, status = "pending", transaction = tx }
+    if tx.kind == "sell" then rememberUnconfirmedSellAuction(tx) end
+end
 skipAttempt = function(message, unknown)
+    S.readTiming = nil
     local tx = DB.transaction
+    local read = S.op or S.send and S.send.extra
+    if not tx and not unknown and read and read.cancelRequest and not S.pending then
+        -- A failed preflight belongs to this request, not to the current rule or a submitted order.
+        S.op, S.send, S.apiWaiting, S.apiWaitStarted = nil, nil, false, nil
+        if S.lastPost == read.cancelPost then S.lastPost, S.lastPostBaseline = nil, nil end
+        S.cancelNewRejection = { request = read.cancelRequest, message = message }
+        S.phase, S.notify = S.intervalUntil and "interval" or "idle", message
+        event("attempt_skipped", read.cancelPost.auctions[1].itemId, 0, 0, message)
+        return
+    end
     local intent = tx or S.pending or S.op and S.op.intent
-    local id = intent and intent.itemId or S.op and S.op.id or S.send and S.send.extra and S.send.extra.id
+    local id = intent and intent.itemId or S.op and S.op.id or S.send and S.send.extra and S.send.extra.id or S.currentItem
     cancelOwnQuote()
-    archiveFailure(intent, (tx or unknown) and "unconfirmed" or "not_sent", message)
+    if tx then
+        S.recordAnomaly(tx, message)
+        if tx.kind == "sell" and Mail then Mail.record_deposit(tx, false, S.session, epoch()) end
+    end
+    archiveFailure(intent, tx and "unconfirmed" or "not_sent", message)
     if intent then resultFor(intent.actionId, tx and "unconfirmed" or "not_sent") end
-    deferItem(id)
     DB.transaction, DB.unknown = nil, nil
     S.pending, S.op, S.send, S.armed, S.verify, S.closedActionId = nil, nil, nil, nil, nil, nil
-    S.scanActive, S.rescan, S.readResume = false, false, false
+    S.scanActive, S.readResume = false, false
+    S.apiWaiting, S.apiWaitStarted, S.apiResumeItem, S.apiResumeAuction = false, nil, nil, nil
     S.lastPost, S.lastPostBaseline = nil, nil
-    if id then invalidateMarket(item(id), false); S.refreshNeeded[id] = true end
-    S.error, S.phase, S.notify = "", S.ah and "idle" or "wait", message .. "；本次按失败跳过，后续按原规则继续。"
+    S.error, S.notify = "", message .. (tx and "；已记录异常订单，后续继续。" or "；本次未提交，后续继续。")
     event("attempt_skipped", id, 0, 0, S.notify)
-    if S.running and S.ah then planAction() end
+    if S.stopMode then finishStop() elseif S.running then serialFinish() else S.phase = "idle" end
 end
 local function guarded(fn, ...)
     local ok, err = pcall(fn, ...)
@@ -782,7 +425,7 @@ local function guarded(fn, ...)
     end
     return ok
 end
-local function rememberUnconfirmedSellAuction(receipt)
+rememberUnconfirmedSellAuction = function(receipt)
     local previous, retained, count, inspected = DB.unconfirmedSellAuctionIds, {}, 0, 0
     if type(previous) == "table" then
         for key, id in pairs(previous) do
@@ -804,37 +447,9 @@ local function rememberUnconfirmedSellAuction(receipt)
     DB.unconfirmedSellAuctionIds = retained
 end
 local function recordUnconfirmedSell(message)
-    local tx = DB.transaction
-    if type(tx) ~= "table" or tx.kind ~= "sell" then return false end
-    local cycle = ensureScanCycle(false)
-    archiveFailure(tx, "unconfirmed", message)
-    deferItem(tx.itemId)
-    DB.unconfirmedSell = { sourceSession = tx.sourceSession or "", actionId = tx.actionId, kind = "sell",
-        itemId = tx.itemId, qty = tx.qty, price = tx.price, total = 0, at = tx.at or 0,
-        createdAuctionId = tx.createdAuctionId or 0, recordedAt = epoch(), status = "unconfirmed",
-        scanCycleId = cycle.id, transaction = tx }
-    rememberUnconfirmedSellAuction(DB.unconfirmedSell)
-    if ruleByID(tx.itemId) then DB.unconfirmedSellCycles[tostring(tx.itemId)] = cycle.id end
-    resultFor(tx.actionId, "unconfirmed")
-    DB.transaction, DB.unknown = nil, nil
-    DB.scheduleAfter = tx.itemId
-    S.op, S.send, S.pending, S.armed, S.verify, S.closedActionId = nil, nil, nil, nil, nil, nil
-    S.lastPost, S.lastPostBaseline, S.scanActive, S.rescan = nil, nil, false, false
-    S.error, S.phase = "", S.running and not S.ah and "wait" or "idle"
-    invalidateMarket(item(tx.itemId), false)
-    S.refreshNeeded[tx.itemId] = true
-    event("sell_unconfirmed", tx.itemId, tx.qty, tx.price, message)
-    if S.running and S.ah then planAction() end
-    S.notify = message .. "；已记录为未确认，本周期不再发布该物品。" .. (S.running and "其他条件照常处理。" or "仍保持暂停。")
+    if type(DB.transaction) ~= "table" or DB.transaction.kind ~= "sell" then return false end
+    skipAttempt(message, true)
     return true
-end
-local function orderedRules()
-    local rules, ordered, first = DB.config.rules, {}, 1
-    for index, rule in ipairs(rules) do
-        if rule.itemId == DB.scheduleAfter then first = index % #rules + 1; break end
-    end
-    for offset = 0, #rules - 1 do ordered[#ordered + 1] = rules[(first + offset - 1) % #rules + 1] end
-    return ordered
 end
 local function validSaleEvidence(value)
     if type(value) ~= "table" or type(value.rows) ~= "table" or type(value.ready) ~= "boolean"
@@ -856,23 +471,33 @@ local function pruneSaleEvidence()
     end
     DB.strategySales = retained
 end
+local function ownedRowsByItem()
+    local groups = {}
+    -- Partial sales can have several rows for one auction. Preserve every row in order.
+    for _, row in ipairs(S.owned) do
+        local rows = groups[row.itemId]
+        if not rows then rows = {}; groups[row.itemId] = rows end
+        rows[#rows + 1] = row
+    end
+    return groups
+end
 local function refreshSaleEvidence()
     pruneSaleEvidence()
     -- The exception needs complete, bounded, exact auction identities. Overflow
     -- disables only this evidence; ordinary cycle limits remain in force.
     if #S.owned > 1000 then DB.strategySales = {}; return end
+    local groups
     for _, rule in ipairs(DB.config.rules) do
         if rule.enabled and rule.strategyEnabled then
+            groups = groups or ownedRowsByItem()
             local key, active, sold = tostring(rule.itemId), {}, {}
-            for _, row in ipairs(S.owned) do
-                if row.itemId == rule.itemId then
-                    local id = tostring(row.auctionId)
-                    if row.status == 0 and row.quantity > 0 then active[id] = row
-                    elseif row.status == 1 then
-                        local sum = sold[id] or { qty = 0, total = 0 }
-                        sum.qty, sum.total = sum.qty + row.quantity, sum.total + row.totalPrice
-                        sold[id] = sum
-                    end
+            for _, row in ipairs(groups[rule.itemId] or {}) do
+                local id = tostring(row.auctionId)
+                if row.status == 0 and row.quantity > 0 then active[id] = row
+                elseif row.status == 1 then
+                    local sum = sold[id] or { qty = 0, total = 0 }
+                    sum.qty, sum.total = sum.qty + row.quantity, sum.total + row.totalPrice
+                    sold[id] = sum
                 end
             end
             local prior = DB.strategySales[key]
@@ -903,12 +528,15 @@ local function soldOutReady(id)
     local value = DB.strategySales and DB.strategySales[tostring(id)]
     return validSaleEvidence(value) and value.ready and next(value.rows) == nil
 end
-local function bagItems(id, choose)
+local function bagItems(id, choose, strict)
     local total, location, count = 0, nil, 0
     local extra = Constants and Constants.InventoryConstants and Constants.InventoryConstants.NumReagentBagSlots or 0
     for bag = 0, (NUM_BAG_SLOTS or 4) + extra do
-        for slot = 1, (C_Container.GetContainerNumSlots(bag) or 0) do
+        local slots = C_Container.GetContainerNumSlots(bag)
+        if strict and not whole(slots, 0, 200) then return nil end
+        for slot = 1, (slots or 0) do
             local info = C_Container.GetContainerItemInfo(bag, slot)
+            if strict and info and (not whole(info.itemID, 1, 10000000) or not whole(info.stackCount, 0, 2000000000)) then return nil end
             if info and info.itemID == id then
                 total = total + (info.stackCount or 0)
                 if choose and (info.stackCount or 0) > count and not info.isLocked and not info.isBound then
@@ -944,7 +572,24 @@ local function updateBags()
     for _, rule in ipairs(DB.config.rules) do
         local it, counts = item(rule.itemId), totals[rule.itemId]
         it.bag, it.owned = counts.bag, counts.owned
+        if counts.bag > 0 then S.pickupRetry[rule.itemId] = nil end
     end
+end
+-- A purchase can reach the inbox before the inventory provider has seen it.
+-- It permits an inbox check, never a synthetic stock count or a take.
+function S.deliveryPending(id)
+    local deliveries = S.inventory and S.inventory.deliveries
+    local bought = id and deliveries and deliveries[id]
+    if not bought then return false end
+    local elapsed = monotime() - bought
+    if elapsed > 72*3600 then deliveries[id] = nil; return false end
+    return elapsed >= 2
+end
+function S.pickupItemId()
+    local wait = S.pickupWait
+    if not wait or monotime() >= wait.deadline or item(wait.id).bag > 0
+        or ((S.inventory.mailCount(wait.id) or 0) <= 0 and not S.deliveryPending(wait.id)) then return 0 end
+    return wait.id
 end
 local function baselineAuctionID(key, quantity)
     local id = type(key) == "string" and key:match("^[1-9]%d*$") and tonumber(key)
@@ -974,7 +619,7 @@ local function pendingTransaction()
     table.sort(baseline, function(a, b) return a.auctionId < b.auctionId end)
     return { sourceSession = tx.sourceSession or "",
         actionId = tx.actionId, kind = tx.kind, itemId = tx.itemId, qty = tx.qty, price = tx.price or 0,
-        total = tx.total or 0, at = tx.at or 0, createdAuctionId = tx.createdAuctionId or 0,
+        total = tx.total or 0, at = tx.at or 0, createdAuctionId = tx.createdAuctionId or 0, depositCopper = tx.depositCopper or 0,
         baseline = baseline, baselineComplete = baselineComplete and baselineCount <= 100 }
 end
 local function reconciledSell()
@@ -999,14 +644,66 @@ local function recoveryReceipt()
         status = value.status, targets = arr(value.targets), at = value.at }
 end
 local function receiptValue(value)
-    return { sourceSession = value.sourceSession, actionId = value.actionId, kind = value.kind,
+    local receipt = { sourceSession = value.sourceSession, actionId = value.actionId, kind = value.kind,
         itemId = value.itemId, qty = value.qty, total = value.total or 0, price = value.price or 0,
         at = value.at, auctionId = value.auctionId or 0, status = "confirmed" }
+    if value.kind == "sell" then
+        receipt.depositStatus = value.depositStatus == "confirmed" and "confirmed" or "unknown"
+        receipt.depositCopper = receipt.depositStatus == "confirmed" and (value.depositActualCopper or value.depositCopper) or nil
+    end
+    return receipt
 end
-local function snapshot()
+function S.executionSnapshot(selected)
+    local states = {}
+    for _, rule in ipairs(DB.config.rules) do
+        if rule.enabled and (not selected or selected[rule.itemId]) then states[tostring(rule.itemId)] = rule.itemId == S.currentItem and "waiting" or "queued" end
+    end
+    local stage = "idle"
+    if DB.transaction then stage = "confirm"
+    elseif S.stopMode == "pause" then stage = "paused"
+    elseif S.running and not S.ah then stage = "wait_ah"
+    elseif S.apiWaiting then stage = "wait_api"
+    elseif S.intervalUntil then stage = "interval"
+    elseif S.pickupWait then stage = "queued"
+    elseif S.op then stage = S.op.kind == "quote" and "quote" or "search"
+    elseif S.send or S.scanActive then stage = "search"
+    elseif S.pending then stage = S.pending.kind == "confirm" and "buy" or S.pending.kind
+    elseif S.running then stage = "queued" end
+    return {itemId=S.currentItem or 0,stage=stage,states=states,stopMode=S.stopMode or "",draining=S.draining == true,
+        throttleRemaining=0}
+end
+function S.anomalySnapshot()
+    local values = arr()
+    local count, offset = #(DB.anomalies or {}), S.anomalyOffset or 0
+    if not whole(offset, 0, math.max(0, count - 1)) then offset = 0 end
+    S.anomalyOffset = offset
+    for index = offset + 1, math.min(offset + 1000, count) do
+        local value = DB.anomalies[index]
+        values[#values + 1] = {sourceSession=value.sourceSession,actionId=value.actionId,itemId=value.itemId,
+            itemName=value.itemName,kind=value.kind,qty=value.qty,price=value.price,total=value.total,
+            depositCopper=value.depositCopper,at=value.at,runId=value.runId,reason=value.reason,status="pending"}
+    end
+    return values, offset
+end
+local function snapshot(full)
+    if S.ah and S.refreshOwnedCache and type(AH.GetNumOwnedAuctions) == "function"
+        and type(AH.GetOwnedAuctionInfo) == "function" then S.refreshOwnedCache(true) end
     updateBags()
-    local focused = type(GetCurrentKeyBoardFocus) == "function" and GetCurrentKeyBoardFocus() or nil
-    local rows = arr()
+    local money = S.probe(GetMoney)
+    local moneyKnown = whole(money, 0, 9007199254740991)
+    local rows, selected = arr(), {}
+    local offset = full and 0 or math.min(S.itemOffset or 0, math.max(0, #DB.config.rules - 1))
+    if not full then
+        -- Keep recent results visible when a desktop poll spans several items.
+        if not S.itemOffset and S.currentItem and #DB.config.rules > 32 then
+            for index, rule in ipairs(DB.config.rules) do
+                if rule.itemId == S.currentItem then offset = math.max(0, index - 32); break end
+            end
+        end
+        for index = offset + 1, math.min(offset + 32, #DB.config.rules) do selected[DB.config.rules[index].itemId] = true end
+        if S.currentItem then selected[S.currentItem] = true end
+        if S.pending then selected[S.pending.itemId] = true end
+    end
     local receipts, owned, failures = arr(), arr(), arr()
     for _, receipt in ipairs(DB.receipts or {}) do receipts[#receipts + 1] = receiptValue(receipt) end
     for index = math.max(1, #(DB.failureArchive or {}) - 99), #(DB.failureArchive or {}) do
@@ -1030,6 +727,7 @@ local function snapshot()
             unitPrice = row.unitPrice, totalPrice = row.totalPrice, status = row.status }
     end
     for _, rule in ipairs(DB.config.rules) do
+        if full or selected[rule.itemId] then
         local it, counts = item(rule.itemId), counter(rule.itemId)
         strategyDecision(rule, it)
         local priceLevels = arr()
@@ -1051,19 +749,36 @@ local function snapshot()
             queueRankKnown = false, queuePosition = "unknown",
             scanSeq = it.scanSeq or 0, priceLevels = priceLevels, priceLevelsTruncated = #it.levels > 20,
             available = it.available, owned = it.owned, bag = it.bag, bought = counts.bought, runBought = runBought(rule.itemId),
-            reservedBought = reservedBought(rule.itemId), sold = counts.sold,
+            reservedBought = 0, sold = counts.sold,
             at = it.at, kind = it.kind, complete = it.complete }
+    end
+    end
+    local anomalies, anomalyOffset = S.anomalySnapshot()
+    local inventory = S.inventory and S.inventory.snapshot(arr) or nil
+    if inventory then
+        local ok, marketKey = pcall(Market.scope)
+        if ok and type(marketKey) == "string" then inventory.marketKey = marketKey end
     end
     local intent = S.pending and { itemId = S.pending.itemId, qty = S.pending.qty, total = S.pending.total or 0, price = S.pending.price or 0, auctionId = S.pending.auctionId or 0, cancelNew = S.pending.cancelNew and true or false, postActionId = S.pending.postActionId or "" } or {}
     if S.pending and S.pending.kind == "sell" and S.pending.sellDuration ~= 2 then intent.sellDuration = S.pending.sellDuration end
+    -- Older clients read refusals from error. Only annotate a frame with no independent error.
+    local rejection = S.cancelNewRejection
+    if rejection and (rejection.request ~= S.ack or S.error ~= "" or S.fatalError or S.phase == "error") then
+        rejection = nil
+    end
     return {
         protocol = "WAA1", version = VERSION, session = S.session, seq = S.seq, ack = S.ack or "",
+        cancelNewRejectedRequest = rejection and rejection.request,
         configAck = S.configAck or "", configRevision = S.generation,
         ah = S.ah, running = S.running, automationStopped = S.automationStopped == true, phase = S.phase, pending = S.pending and S.pending.kind or "",
-        manualBusy = monotime() < (S.manualUntil or 0), marketBusy = M.busy(),
-        error = S.error, notify = S.notify, fatalError = S.fatalError and true or false, scan = S.scan, nextScan = math.max(0, math.ceil(S.nextScan - monotime())),
-        spent = DB.spent, buyCount = DB.buyCount, items = rows, events = arr(S.events), unknown = DB.unknown and true or false,
-        reservedSpent = reservedSpent(), reservedBuyCount = reservedBuyCount(), recovery = recoveryReceipt(),
+        pickupItemId = S.pickupItemId(),
+        pickupDeliveryId = S.deliveryPending(S.currentItem) and S.currentItem or 0,
+        manualBusy = false, marketBusy = Market.busy(),
+        error = rejection and rejection.message or S.error, notify = S.notify, fatalError = S.fatalError and true or false, scan = S.scan, nextScan = math.max(0, math.ceil(S.nextScan - monotime())),
+        money = moneyKnown and money or 0, moneyKnown = moneyKnown,
+        spent = DB.spent, buyCount = DB.buyCount, items = rows, itemTotal = #DB.config.rules, itemOffset = offset,
+        stateComplete = full or #rows == #DB.config.rules, statePage = not full and S.statePage and S.statePage() or nil, events = arr(S.events), unknown = DB.unknown and true or false,
+        reservedSpent = 0, reservedBuyCount = 0, recovery = recoveryReceipt(),
         runId = DB.run and DB.run.id or "", runSpent = runSpent(),
         runActive = DB.run and DB.run.runningIntent ~= false or false, runStartRequest = DB.run and DB.run.startRequest or "",
         runPaused = DB.run and DB.run.runPaused == true or false,
@@ -1071,27 +786,74 @@ local function snapshot()
         scanInterval = DB.scanCycle and DB.scanCycle.delay or 0,
         runBuyCount = DB.run and math.max(0, DB.buyCount - (tonumber(DB.run.buyCountBase) or 0)) or 0,
         actionId = S.pending and S.pending.actionId or "", transaction = DB.transaction ~= nil, lastResult = S.lastResult,
-        intent = intent, auctionMarket = M.snapshot(),
+        intent = intent, auctionMarket = Market.snapshot(),
         lastPost = S.lastPost or {}, pendingTx = pendingTransaction(), reconciledSell = reconciledSell(),
         unconfirmedSell = unconfirmedSell(),
         receipts = receipts, receiptEvicted = DB.receiptEvicted or 0, failedAttempts = failures, failureEvicted = DB.failureEvicted or 0, owned = owned,
         ownedComplete = S.ownedComplete and #S.owned <= 1000 and true or false,
+        mail = Mail and Mail.snapshot(arr) or nil,
+        merchant = Merchant and Merchant.snapshot(arr) or nil,
+        reentry = Reentry and Reentry.snapshot() or nil,
+        guardian = Guardian and Guardian.snapshot(DB, arr, validRun(DB.run), not full and selected or nil, S.items) or nil,
+        guardianRestore = Guardian and Guardian.receipt() or nil,
+        inventory = inventory, inventoryRefresh = S.inventoryRefresh or "",
+        execution = S.executionSnapshot(not full and selected or nil), anomalies = anomalies, anomalyCount = #(DB.anomalies or {}),
+        anomalyOffset = anomalyOffset, anomalyNextOffset = anomalyOffset + #anomalies,
+        anomalyHasMore = anomalyOffset + #anomalies < #(DB.anomalies or {}),
+        anomalyResolution = DB.anomalyResolution or {},
         telemetry = {
+            mailVersion = Mail and 1 or 0, mailMoneyVersion = Mail and 1 or 0, mailDepositVersion = Mail and 1 or 0,
+            autoPickupVersion = 1, autoMailMoneyVersion = Mail and Reentry and 1 or 0,
+            moneyHoldReady = S.moneyHold ~= nil and S.moneyHold == S.ack,
+            mailBusy = Mail and Mail.busy() or false, mailOpen = Mail and Mail.is_open() or false,
+            merchantVersion = Merchant and 1 or 0, merchantBusy = Merchant and Merchant.busy() or false,
+            reentryVersion = Reentry and 1 or 0,
+            guardianRestoreVersion = Guardian and 2 or 0,
             challenge = S.challenge, publishedAt = S.publishedAt or GetTimePreciseSec(), frameSeq = S.seq,
             transportGeneration = S.transportGeneration, receiverReady = S.receiverReady,
             receiverNonce = S.receiverNonce, receiverOpenedAt = S.receiverOpenedAt,
             receiverRemaining = math.max(0, S.receiverDeadline - monotime()),
-            uiBusy = type(GetCurrentKeyBoardFocus) ~= "function" or (focused ~= nil and focused ~= receiverBox), manualBusy = monotime() < (S.manualUntil or 0), marketBusy = M.busy(), marketScopeDiag = M.scopeDiagnostic(), reject = S.receiverReject, keys = S.keys, bindings = S.bindings, uiVersion = UI_VERSION,
-            rulesVersion = 4, hotConfigVersion = 1, randomIntervalVersion = 1, recoveryVersion = 1, fairSchedulingVersion = 1, tradeSafetyVersion = 1, auctionDurationVersion = 1, buyStagesVersion = 1, sellContinueVersion = 1, manualRecoveryVersion = 1, stopVersion = 1, stopKeyVersion = 1, pauseResumeVersion = 1, universalPauseVersion = 1, autonomousRecoveryVersion = 1, marketVersion = 1, focusCheckSupported = type(GetCurrentKeyBoardFocus) == "function",
+            uiBusy = S.uiBusy == true, manualBusy = false, marketBusy = Market.busy(), marketScopeDiag = Market.scopeDiagnostic(), reject = S.receiverReject, keys = S.keys, bindings = S.bindings, uiVersion = UI_VERSION,
+            ruleTransportVersion = 1, itemPageVersion = 1, executionCycleVersion = 2,
+            serialTradeVersion = 1, deltaConfirmVersion = 1, exceptionOrderVersion = 1, stopDrainVersion = 1, rulesVersion = #DB.config.rules > 30 and 5 or 4, hotConfigVersion = 0, randomIntervalVersion = 1, itemIntervalVersion = 1, recoveryVersion = 1, fairSchedulingVersion = 1, tradeSafetyVersion = 1, auctionDurationVersion = 1, buyStagesVersion = 1, sellContinueVersion = 1, manualRecoveryVersion = 1, stopVersion = 1, stopKeyVersion = 1, pauseResumeVersion = 1, universalPauseVersion = 1, autonomousRecoveryVersion = 1, marketVersion = 1, focusCheckSupported = type(GetCurrentKeyBoardFocus) == "function",
             bootstrapNonce = S.bootstrapNonce, bootstrapActive = S.bootstrapActive,
             bootstrapBits = #S.bootstrapBuffer, bootstrapRemaining = math.max(0, S.bootstrapDeadline - monotime()),
+            stopBootstrapBits = #S.stopBootstrapBuffer, lastBootstrapBits = S.lastBootstrapBits,
+            lastStopBits = S.lastStopBits, receiverKeyUpInstalled = S.receiverKeyUpInstalled == true,
+            bootstrapCommitLocked = S.bootstrapCommitLocked and S.bootstrapCommitLocked() or false,
+            commitKeyUps = {receiver = S.commitReceiverUps, focus = S.commitFocusUps, binding = S.commitBindingUps},
+            commitCloseReleases = S.commitCloseReleases,
+            modifierDown = {shift = S.probe(IsShiftKeyDown) == true, control = S.probe(IsControlKeyDown) == true,
+                alt = S.probe(IsAltKeyDown) == true},
             anchor = { format = "WAA2_ANCHOR_4", tableAddress = telemetryAnchorAddress, beginMarker = telemetryAnchor[1], endMarker = telemetryAnchor[4], slots = 4 },
         },
     }
 end
 local function adler32(text)
     local a, b = 1, 0
-    for index = 1, #text do a = (a + string.byte(text, index)) % 65521; b = (b + a) % 65521 end
+    local byte = string.byte
+    -- Bound each block's sums before reduction, including all-255 byte input.
+    for offset = 1, #text, 5552 do
+        local index, last = offset, math.min(offset + 5551, #text)
+        -- Read eight bytes per Lua API call while retaining the exact rolling sums.
+        while index + 7 <= last do
+            local x1, x2, x3, x4, x5, x6, x7, x8 = byte(text, index, index + 7)
+            a = a + x1; b = b + a
+            a = a + x2; b = b + a
+            a = a + x3; b = b + a
+            a = a + x4; b = b + a
+            a = a + x5; b = b + a
+            a = a + x6; b = b + a
+            a = a + x7; b = b + a
+            a = a + x8; b = b + a
+            index = index + 8
+        end
+        for tail = index, last do
+            a = a + byte(text, tail)
+            b = b + a
+        end
+        a, b = a % 65521, b % 65521
+    end
     return string.format("%04x%04x", b, a)
 end
 publishTelemetry = function()
@@ -1099,7 +861,18 @@ publishTelemetry = function()
     S.seq, S.publishedAt = S.seq + 1, GetTimePreciseSec()
     local value = snapshot()
     local payload = json(value)
+    if #payload > 900000 and value.inventory then
+        value.inventory, value.inventoryDeferred = nil, true
+        payload = json(value)
+    end
     if #payload > 900000 then value.events = arr(); payload = json(value) end
+    while #payload > 900000 and #value.anomalies > 1 do
+        local keep = math.max(1, math.floor(#value.anomalies / 2))
+        while #value.anomalies > keep do table.remove(value.anomalies) end
+        value.anomalyNextOffset = value.anomalyOffset + #value.anomalies
+        value.anomalyHasMore = true
+        payload = json(value)
+    end
     if #payload > 900000 then return end
     local identity = S.session .. "|" .. S.seq .. "|" .. S.challenge
     local envelope = "WAA2_BEGIN|" .. identity .. "|" .. #payload .. "|" .. adler32(payload) .. "\n" .. payload .. "\nWAA2_END|" .. identity
@@ -1122,185 +895,361 @@ local function showCommand()
     exportBox:ClearFocus(); exportFrame:Hide()
     commandFrame:Show(); commandBox:SetText(""); commandBox:SetFocus()
 end
+local function expireApiWait(now)
+    local limit = S.send and 120 or 60
+    if DB.transaction or not S.apiWaitStarted or now - S.apiWaitStarted < limit then return false end
+    if S.running and S.scanIndex == 0 and S.scanRules and S.scanRules[1] then
+        S.scanIndex, S.currentItem = 1, S.scanRules[1].itemId
+    end
+    local id = S.currentItem or 0
+    local message = "游戏接口持续未就绪（" .. limit .. "秒），本次未发送请求已取消。"
+    skipAttempt(message, false)
+    event("error", id, 0, 0, message)
+    if not S.running then S.phase, S.error = "error", message end
+    return true
+end
 local function canSend()
-    local now = monotime()
-    while S.queryTimes[1] and now - S.queryTimes[1] >= 60 do table.remove(S.queryTimes, 1) end
-    if #S.queryTimes >= 90 then return false end
-    if type(AH.IsThrottledMessageSystemReady) == "function" and not AH.IsThrottledMessageSystemReady() then return false end
+    -- Readiness does not expose quota exhaustion, its cause, or a cooldown.
+    local ready = type(AH.IsThrottledMessageSystemReady) ~= "function"
+        or S.probe(AH.IsThrottledMessageSystemReady) == true
+    if not ready then
+        local now = monotime()
+        S.apiWaitStarted = S.apiWaitStarted or now
+        if expireApiWait(now) then return false end
+        S.apiWaiting = true
+        S.phase = "waiting_api"
+        S.notify = S.send and not DB.transaction and now - S.apiWaitStarted >= 60
+            and "游戏接口等待较久，仍在核对就绪状态，保留当前物品和已有行情。"
+            or "接口暂未就绪，等待就绪后继续；未发送新请求。"
+        return false
+    end
+    if S.apiWaiting then
+        S.apiWaiting, S.apiWaitStarted = false, nil
+        S.phase = S.pending and "ready" or (S.send or S.scanActive) and "scanning" or S.intervalUntil and "interval" or "idle"
+        S.notify = "接口已就绪，继续处理。"
+    end
     return true
 end
 local function quoteActive()
     local remaining = AH.GetQuoteDurationRemaining()
     return type(remaining) == "number" and remaining > 0 and remaining < math.huge
 end
-local ownRead, readHooks = false, {}
 local function abandonRead(message)
     if DB.transaction or DB.unknown then return false end
+    S.readTiming = nil
+    S.apiWaiting, S.apiWaitStarted = false, nil
     local actionId = S.pending and S.pending.actionId or S.op and S.op.kind == "quote" and S.op.intent.actionId
     clearPending()
     if actionId then
         S.cancelledReadActionId = actionId
         S.lastResult = { actionId = actionId, status = "not_sent" }
     end
-    S.op, S.send, S.scanActive, S.rescan, S.ownedComplete = nil, nil, false, false, false
+    S.op, S.send, S.scanActive, S.ownedComplete = nil, nil, false, false
     for _, rule in ipairs(DB.config.rules) do invalidateMarket(item(rule.itemId), not rule.enabled) end
     S.error, S.phase, S.notify = "", "idle", message
     return true
 end
-local function externalQuery()
-    if ownRead or not DB or not S.ah then return end
-    if M.busy() then M.release("cancelled", "手动拍卖查询开始，本次采集已取消。") end
-    S.manualUntil = monotime() + 2
-    local resume = S.running or S.scanActive or S.op or S.send or S.readResume
-    if resume and abandonRead("正在让出拍卖查询，手动浏览结束后自动继续。") then S.readResume = S.running end
-end
-local function installReadHooks()
-    if type(hooksecurefunc) ~= "function" then return end
-    for _, name in ipairs({ "SendSearchQuery", "SendSellSearchQuery", "SendBrowseQuery", "QueryOwnedAuctions",
-        "RequestMoreCommoditySearchResults", "RequestMoreItemSearchResults", "RequestMoreBrowseResults",
-        "RefreshCommoditySearchResults", "RefreshItemSearchResults", "SearchForItemKeys", "SearchForFavorites" }) do
-        if not readHooks[name] and type(AH[name]) == "function" then
-            local ok = pcall(hooksecurefunc, AH, name, externalQuery)
-            if ok then readHooks[name] = true end
-        end
-    end
-    if not readHooks.ReplicateItems and type(AH.ReplicateItems) == "function" then
-        local ok = pcall(hooksecurefunc, AH, "ReplicateItems", M.externalReplicate)
-        if ok then readHooks.ReplicateItems = true end
-    end
-    M.replicateHookInstalled = readHooks.ReplicateItems == true
-end
 local function recoverRead(message)
-    local read = S.op or S.send and S.send.extra
-    local kind = S.op and S.op.kind or S.send and S.send.kind
-    if not DB.transaction and not DB.unknown and #DB.config.rules > 1 and S.scanActive and kind == "search" and read and read.id then
-        local id = read.id
-        archiveFailure({kind="read", itemId=id}, "not_sent", message)
-        deferItem(id)
-        DB.scheduleAfter = id
-        invalidateMarket(item(id), false)
-        S.refreshNeeded[id] = true
-        S.strategyRefreshes = S.strategyRefreshes or {}
-        S.strategyRefreshes[id] = true
-        S.op, S.send = nil, nil
-        event("read_skipped", id, 0, 0, message)
-        nextItem()
+    if DB.transaction then return false end
+    skipAttempt(message, false)
+    return true
+end
+local function expireReadQueue(now)
+    local send = S.send
+    if not send then return false end
+    if send.extra.cancelDeadline and now >= send.extra.cancelDeadline then
+        skipAttempt("等待新挂单列表超时，未撤单。", false)
         return true
     end
-    local failedId = S.op and S.op.intent and S.op.intent.itemId
-    if failedId then deferItem(failedId) end
-    cancelOwnQuote()
-    if not abandonRead(message) then return false end
-    ensureScanCycle(false)
-    S.readRecoveryCount = (S.readRecoveryCount or 0) + 1
-    if S.readRecoveryCount <= 2 then
-        S.readResume, S.readRetryAt = S.running, monotime() + 2
-        event("read_retry", 0, S.readRecoveryCount, 0, message)
+    local submitted = DB.transaction ~= nil
+    if S.apiWaiting and not submitted then return false end
+    if now <= send.untilTime then return false end
+    local message = submitted and "已提交操作的接口确认等待超时。" or "只读请求排队等待超时。"
+    skipAttempt(message, submitted)
+    if not submitted and not S.running and not S.stopMode then S.phase, S.error = "error", message end
+    return true
+end
+local wakeRead
+local function dispatchRead(send)
+    local tx = DB.transaction
+    if send.transaction ~= tx or not S.ah or S.op or not Market.allowsAssistantWork(true) then return end
+    if tx then
+        if tx.kind ~= "cancel" or send.kind ~= "owned" or send.extra.purpose ~= "verify" then return end
+    elseif S.automationStopped or S.stopMode or DB.unknown or S.pending or S.verify
+        or S.intervalUntil and send.extra.purpose ~= "cancelnew" then return end
+    local now = monotime()
+    if expireReadQueue(now) then return end
+    if not canSend() then
+        send.readyAt = nil
+        if S.send == send and not send.checkScheduled then
+            -- A lost READY event must not strand a live request. Recheck the same queue entry.
+            send.checkScheduled = true
+            local session = S.session
+            C_Timer.After(2, function()
+                send.checkScheduled = nil
+                if S.send == send and S.session == session then wakeRead() end
+            end)
+        end
+        return
+    end
+    S.send = nil
+    S.op = send.extra
+    S.op.kind, S.op.deadline = send.kind, S.op.cancelDeadline or now + 10
+    S.op.readTiming, S.op.queuedAt, S.op.readyAt = send.readTiming, send.queuedAt, send.readyAt
+    local ok = pcall(send.fn)
+    if not ok then skipAttempt("只读接口调用失败。", tx ~= nil) end
+end
+wakeRead = function()
+    local send = S.send
+    if not send or S.readWake == send then return end
+    S.readWake = send
+    local session = S.session
+    -- Ready and result events can fire inside the native call. Dispatch on the next frame.
+    C_Timer.After(0, function()
+        if S.readWake ~= send then return end
+        S.readWake = nil
+        if S.session ~= session or S.send ~= send then return end
+        guarded(dispatchRead, send)
+    end)
+end
+function S.recordReadCall(kind)
+    local op, timing = S.op, S.readTiming
+    if not timing or not op or op.readTiming ~= timing then return end
+    local now = monotime()
+    op.sentAt = now
+    timing[kind] = (timing[kind] or 0) + 1
+    timing.queue = timing.queue + now - op.queuedAt
+    if op.readyAt then
+        timing.wakes = timing.wakes + 1
+        timing.wake = timing.wake + now - op.readyAt
+    end
+end
+function S.recordReadReply()
+    local op, timing = S.op, S.readTiming
+    if not timing or not op or op.readTiming ~= timing or not op.sentAt then return end
+    timing.reply = timing.reply + monotime() - op.sentAt
+    op.sentAt = nil
+end
+local function readRequest(kind, send, extra)
+    local tx = DB.transaction
+    if not Market.allowsAssistantWork(tx) then return end
+    if S.automationStopped and not tx then return end
+    local cancelVerification = tx and tx.kind == "cancel" and kind == "owned" and extra and extra.purpose == "verify"
+    if not S.ah and not cancelVerification then S.phase, S.notify = "wait", "请打开拍卖行。"; return end
+    S.readResume = false
+    local now = monotime()
+    S.send = { kind = kind, fn = send, extra = extra or {}, untilTime = now + 15, transaction = tx,
+        readTiming = S.readTiming, queuedAt = S.readTiming and now or nil }
+    S.phase = S.ah and "scanning" or "wait"
+    if S.ah then wakeRead() end
+end
+finishStop = function()
+    if DB.transaction then S.draining, S.phase = true, "wait"; return end
+    S.draining = false
+    S.op, S.send, S.scanActive, S.verify, S.pending, S.intervalUntil = nil, nil, false, nil, nil, nil
+    if S.stopMode == "stop" then
+        S.currentItem, S.scanRules, S.scanIndex, S.itemBought, S.itemSold = nil, nil, 0, nil, nil
+        if DB.run then DB.run.cursorItemId = nil end
+    end
+    S.phase = "idle"
+    S.notify = S.stopMode == "pause" and "已暂停；继续时从当前物品重新核实。" or "已结束；下次开始从首条规则处理。"
+end
+serialFinish = function()
+    if S.stopMode then finishStop(); return end
+    S.scanActive, S.op, S.send, S.verify, S.metadataRequest = false, nil, nil, nil, nil
+    if not S.running then S.phase = "idle"; return end
+    local low, high = DB.config.item_interval_min or 1, DB.config.item_interval_max or 3
+    local delay = low == high and low or math.random(low, high)
+    S.intervalUntil = monotime() + delay
+    S.phase, S.notify = "interval", "本物品处理结束，等待" .. delay .. "秒后处理下一物品。"
+end
+local function finishCompletedItem(id)
+    if not S.running or S.currentItem ~= id or not (S.itemBought or S.itemSold or S.intervalUntil) then return false end
+    S.marketRecheck = nil
+    if S.intervalUntil then
+        S.scanActive, S.phase = false, "interval"
     else
-        S.readResume, S.readRetryAt = false, nil
-        ensureScanCycle(false)
-        S.readDeferredUntil = math.max(monotime() + 2, S.nextScan)
-        S.notify = "本轮只读查询重试已达上限，等待下轮自动查价。"
-        event("read_deferred", 0, S.readRecoveryCount, 0, S.notify)
+        serialFinish()
     end
     return true
 end
-local function readRequest(kind, send, extra)
-    if M.busy() and not (M.status == "queued" and DB.transaction) then return end
-    if S.automationStopped then return end
-    if not S.ah then S.phase, S.notify = "wait", "请打开拍卖行。"; return end
-    if not DB.transaction and (monotime() < (S.manualUntil or 0) or monotime() < (S.readDeferredUntil or 0)) then
-        S.scanActive, S.readResume, S.phase = false, S.running, "idle"
-        return
+function S.sellDebit(tx, delta)
+    if tx.depositAmbiguous or delta == nil then return nil end
+    local expected = tx.depositCopper
+    if not whole(expected, 0, 9007199254740991) then return nil end
+    -- The actual charge may differ from the quote. A debit above both the
+    -- quote and the entire listing, or a reversal, breaks wallet attribution.
+    if delta < 0 or delta > expected and (expected == 0 or not whole(tx.price, 1, 1000000000000)
+        or not whole(tx.qty, 1, 10000) or delta > tx.price * tx.qty) then
+        tx.depositAmbiguous = true
+        return nil
     end
-    S.readResume = false
-    S.send = { kind = kind, fn = send, extra = extra or {}, untilTime = monotime() + 15 }
-    S.phase = "scanning"
+    return delta
 end
-local function successTransaction(message)
-    local tx = DB.transaction
-    if not tx then return end
-    local recheck = S.verify and S.verify.recheck
-    if recheck then
-        DB.reconciledSell = { sourceSession = tx.sourceSession, actionId = tx.actionId, kind = "sell",
-            itemId = tx.itemId, qty = tx.qty, price = tx.price, total = tx.total or 0,
-            at = tx.at, createdAuctionId = tx.createdAuctionId or 0, verifiedAt = epoch(), status = "confirmed" }
+function S.invalidateDepositObservations()
+    for _, old in ipairs(type(DB.pendingDepositObservations) == "table" and DB.pendingDepositObservations or {}) do
+        old.depositAmbiguous = true
     end
+end
+function S.observePendingDeposits()
+    local pending = DB.pendingDepositObservations
+    if type(pending) ~= "table" or not Mail then return end
+    local money, now, eligible = S.probe(GetMoney), epoch(), nil
+    if not whole(money, 0, 9007199254740991) then return end
+    for _, tx in ipairs(pending) do
+        if type(tx) == "table" and not tx.depositAmbiguous and tx.sourceSession == S.session
+            and whole(tx.depositObserveUntil, now, 9007199254740991) then
+            if eligible then eligible.depositAmbiguous, tx.depositAmbiguous = true, true
+            else eligible = tx end
+        end
+    end
+    if not eligible or eligible.depositAmbiguous then return end
+    local tx = eligible
+    if not whole(tx.depositMoneyBefore, 0, 9007199254740991) then return end
+    local actual = S.sellDebit(tx, tx.depositMoneyBefore - money)
+    if not whole(actual, 1, 9007199254740991) then return end
+    tx.depositCopper, tx.depositActualCopper, tx.depositPaid, tx.depositStatus = actual, actual, true, "confirmed"
+    Mail.record_deposit(tx, true, S.session, tx.at)
+    if tx.depositStatus == "confirmed" then
+        for _, receipt in ipairs(DB.receipts or {}) do
+            if receipt.sourceSession == tx.sourceSession and receipt.actionId == tx.actionId then
+                receipt.depositCopper, receipt.depositActualCopper, receipt.depositStatus = actual, actual, "confirmed"
+            end
+        end
+        for index, value in ipairs(pending) do if value == tx then table.remove(pending, index); break end end
+    end
+end
+function S.recordSellDeposit(tx)
+    if tx.depositStatus == "confirmed" and whole(tx.depositActualCopper, 0, 9007199254740991) then
+        tx.depositExpectedCopper = tx.depositExpectedCopper or tx.depositCopper
+        tx.depositCopper, tx.depositPaid = tx.depositActualCopper, true
+    end
+    Mail.record_deposit(tx, not tx.depositAmbiguous, S.session, tx.at or epoch())
+    if tx.depositStatus == "confirmed" or tx.depositAmbiguous then return end
+    if DB.pendingDepositObservations == nil then DB.pendingDepositObservations = {} end
+    if type(DB.pendingDepositObservations) ~= "table" then error("押金待观察记录损坏，原记录保留。") end
+    for _, old in ipairs(DB.pendingDepositObservations) do
+        if old.sourceSession == tx.sourceSession and old.actionId == tx.actionId then return end
+    end
+    DB.pendingDepositObservations[#DB.pendingDepositObservations + 1] = {
+        kind="sell", sourceSession=tx.sourceSession, actionId=tx.actionId, itemId=tx.itemId, qty=tx.qty,
+        at=tx.at or epoch(), price=tx.price, depositCopper=tx.depositCopper, depositMoneyBefore=tx.depositMoneyBefore,
+        depositObserveUntil=epoch()+10, depositStatus="unknown"}
+    if #DB.pendingDepositObservations > 128 then table.remove(DB.pendingDepositObservations, 1) end
+end
+S.accountTransaction = function(tx, manual)
+    DB.confirmedActions = DB.confirmedActions or {}
+    local identity = (tx.sourceSession or S.session) .. ":" .. tostring(tx.actionId)
+    if DB.confirmedActions[identity] then return false end
+    for _, receipt in ipairs(DB.receipts or {}) do
+        if receipt.sourceSession == tx.sourceSession and receipt.actionId == tx.actionId then
+            DB.confirmedActions[identity] = true
+            return false
+        end
+    end
+    if manual and tx.kind == "sell" and not whole(tx.createdAuctionId, 1, 9007199254740991) then
+        DB.ambiguousSellItems = DB.ambiguousSellItems or {}
+        DB.ambiguousSellItems[tostring(tx.itemId)] = true
+    end
+    if tx.kind == "sell" and Mail then S.recordSellDeposit(tx) end
     local counts = counter(tx.itemId)
     if tx.kind == "buy" then
         counts.bought = counts.bought + tx.qty
         DB.spent, DB.buyCount = DB.spent + tx.total, DB.buyCount + tx.qty
+        if manual and DB.run and tx.runId ~= DB.run.id then
+            DB.run.spentBase, DB.run.buyCountBase = DB.run.spentBase + tx.total, DB.run.buyCountBase + tx.qty
+            local key = tostring(tx.itemId)
+            DB.run.boughtBase[key] = (DB.run.boughtBase[key] or 0) + tx.qty
+        end
     elseif tx.kind == "sell" then counts.sold = counts.sold + tx.qty
     elseif tx.kind == "cancel" and tx.cancelNew and S.lastPost then S.lastPost.cancelled = true end
-    if tx.sourceSession and tx.sourceSession ~= "" then
-        DB.receipts = DB.receipts or {}
-        local receipt = receiptValue(tx)
-        receipt.at = epoch()
-        receipt.auctionId = tx.kind == "sell" and (tx.receiptAuctionId or 0) or (tx.auctionId or 0)
-        DB.receipts[#DB.receipts + 1] = receipt
-        if #DB.receipts > 1000 then
-            table.remove(DB.receipts, 1)
-            DB.receiptEvicted = (DB.receiptEvicted or 0) + 1
-        end
-    end
+    DB.receipts = DB.receipts or {}
+    local receipt = receiptValue(tx)
+    receipt.at = epoch()
+    receipt.auctionId = tx.kind == "sell" and (tx.receiptAuctionId or 0) or (tx.auctionId or 0)
+    DB.receipts[#DB.receipts + 1] = receipt
+    if #DB.receipts > 1000 then table.remove(DB.receipts, 1); DB.receiptEvicted = (DB.receiptEvicted or 0) + 1 end
+    DB.confirmedActions[identity] = true
+    return true
+end
+local function successTransaction(message)
+    local tx = DB.transaction
+    if not tx then return end
+    S.accountTransaction(tx)
     event(tx.kind .. "_confirmed", tx.itemId, tx.qty, tx.price or 0, message)
     resultFor(tx.actionId, "confirmed")
-    if S.attemptFailures then S.attemptFailures[tx.itemId] = nil end
-    if S.attemptAfter then S.attemptAfter[tx.itemId] = nil end
-    DB.transaction, DB.unknown, S.op, S.pending, S.verify = nil, nil, nil, nil, nil
+    DB.transaction, DB.unknown, S.op, S.pending, S.verify, S.send = nil, nil, nil, nil, nil, nil
     S.error, S.notify = "", message
-    DB.scheduleAfter = tx.itemId
-    invalidateMarket(item(tx.itemId), false)
-    S.refreshNeeded[tx.itemId] = true
-    if S.strategyRefreshes then S.strategyRefreshes[tx.itemId] = nil end
-    if recheck then
-        S.running, S.phase, S.lastPost, S.lastPostBaseline = false, "idle", nil, nil
-    elseif S.ah then planAction() else S.phase = "wait" end
+    if tx.kind == "buy" then
+        S.itemBought = true
+        if S.inventory then
+            S.inventory.deliveries = S.inventory.deliveries or {}
+            S.inventory.deliveries[tx.itemId] = monotime()
+        end
+        if DB.run then DB.run.cursorBought = true end
+    elseif tx.kind == "sell" then
+        S.itemSold = true
+        if DB.run then DB.run.cursorSold = true end
+    end
+    if S.stopMode then finishStop(); return end
+    serialFinish()
 end
-requestOwned = function(purpose, auctionId)
-    if M.busy() and not (M.status == "queued" and DB.transaction) then return end
+function S.cancelIdentitySafe(id)
+    if DB.ambiguousSellItems and DB.ambiguousSellItems[tostring(id)] then return false end
+    for _, value in ipairs(DB.anomalies or {}) do
+        local tx = value.transaction or value
+        if value.kind == "sell" and value.itemId == id and not whole(tx.createdAuctionId, 1, 9007199254740991) then return false end
+    end
+    return true
+end
+confirmDelta = function()
+    local tx = DB.transaction
+    if not tx or tx.kind ~= "buy" and tx.kind ~= "sell" then return false end
+    local money = S.probe(GetMoney)
+    local walletKnown = whole(money, 0, 9007199254740991) and whole(tx.moneyBefore, 0, 9007199254740991)
+    if tx.kind == "buy" then
+        if not walletKnown then return false end
+        if tx.sourceSession ~= S.session then return false end
+        if tx.moneyBefore - money ~= tx.total then return false end
+        successTransaction("已按实际钱包扣款确认买入。")
+    else
+        local bag = S.probe(function() return bagItems(tx.itemId, false) end)
+        local actual = S.sellDebit(tx, tx.sourceSession == S.session and walletKnown and tx.moneyBefore - money or nil)
+        if whole(actual, 1, 9007199254740991) then
+            tx.moneyDeltaConfirmed, tx.depositPaid = true, true
+            tx.depositActualCopper, tx.depositStatus = actual, "confirmed"
+        end
+        if whole(bag, 0, 9007199254740991) and whole(tx.bagBefore, tx.qty, 9007199254740991)
+            and tx.bagBefore - bag == tx.qty then tx.bagDeltaConfirmed = true end
+        if not tx.bagDeltaConfirmed and not tx.moneyDeltaConfirmed then return false end
+        if tx.bagDeltaConfirmed and tx.depositCopper == 0 and actual == 0 then
+            tx.depositActualCopper, tx.depositStatus, tx.depositPaid = 0, "confirmed", true
+        elseif not tx.moneyDeltaConfirmed then
+            tx.depositPaid, tx.depositStatus, tx.depositActualCopper = false, "unknown", nil
+        end
+        if tx.createdAuctionId and S.cancelIdentitySafe(tx.itemId) and not DB.unconfirmedSellIdOverflow
+            and not (DB.unconfirmedSellAuctionIds and DB.unconfirmedSellAuctionIds[tostring(tx.createdAuctionId)])
+            and not (tx.baseline and tx.baseline[tostring(tx.createdAuctionId)]) then
+            tx.receiptAuctionId = tx.createdAuctionId
+            S.lastPost = {session=S.session, actionId=tx.actionId, safe=true, cancelled=false, sold=false,
+                auctions=arr({{auctionId=tx.createdAuctionId,itemId=tx.itemId,quantity=tx.qty,unitPrice=tx.price}})}
+            S.lastPostBaseline = tx.baseline
+        end
+        successTransaction("已按实际押金扣款或背包扣量确认上架。")
+    end
+    return true
+end
+requestOwned = function(purpose, auctionId, check)
+    if not Market.allowsAssistantWork(DB.transaction) then return end
     S.ownedComplete = false
     readRequest("owned", function()
+        S.recordReadCall("owned")
         AH.QueryOwnedAuctions({ { sortOrder = Enum.AuctionHouseSortOrder.Name, reverseSort = false } })
-    end, { purpose = purpose, auctionId = auctionId })
+    end, check or { purpose = purpose, auctionId = auctionId })
 end
 local function beginSellVerification(recheck)
-    S.verify = { transaction = DB.transaction, attempts = 1, deadline = monotime() + 8, recheck = recheck == true }
+    S.verify = { transaction = DB.transaction, deadline = monotime() + 8, recheck = recheck == true }
     requestOwned("verify")
-end
-local function sellEvidence(tx)
-    if not validSellBaseline(tx.baseline) or DB.unconfirmedSellIdOverflow then return end
-    local previousIds = DB.unconfirmedSellAuctionIds or {}
-    if tx.createdAuctionId and previousIds[tostring(tx.createdAuctionId)] then return end
-    if tx.createdAuctionId and tx.baseline[tostring(tx.createdAuctionId)] == nil then
-        local active, sold, found = 0, 0, false
-        for _, row in ipairs(S.owned) do
-            if row.auctionId == tx.createdAuctionId then
-                if row.itemId ~= tx.itemId then return end
-                if row.status == 0 and row.unitPrice == tx.price then active = active + row.quantity
-                elseif row.status == 1 and row.totalPrice == row.quantity * tx.price then sold = sold + row.quantity
-                else return end
-                found = true
-            end
-        end
-        if found and active + sold == tx.qty then
-            return { auctionId = tx.createdAuctionId, itemId = tx.itemId, quantity = tx.qty,
-                unitPrice = tx.price, activeQuantity = active }
-        end
-        return
-    end
-    local match
-    for _, row in ipairs(S.owned) do
-        if row.itemId == tx.itemId and row.status == 0 and row.unitPrice == tx.price and (not tx.createdAuctionId or row.auctionId == tx.createdAuctionId)
-            and not previousIds[tostring(row.auctionId)] then
-            local previous = tx.baseline[tostring(row.auctionId)] or 0
-            if type(previous) == "number" and previous >= 0 and previous == math.floor(previous) and row.quantity - previous == tx.qty then
-                if match then return end
-                match = row
-            end
-        end
-    end
-    return match
 end
 local function retrySellVerification()
     local verify = S.verify
@@ -1309,30 +1258,13 @@ local function retrySellVerification()
         return
     end
     if monotime() >= verify.deadline then recordUnconfirmedSell("上架结果未在核验窗口内确认"); return end
-    verify.nextAttempt = verify.attempts < 3 and monotime() + 1 or nil
-    S.phase, S.notify = "wait", "新增挂单暂未出现在完整列表中，等待只读重查；不会再次发布。"
+    S.phase, S.notify = "wait", "挂单列表不能代替实际变化，等待钱包与背包确认；不会再次发布。"
 end
 local function finishSellVerification()
-    local tx = DB.transaction
-    local matched = tx and tx.kind == "sell" and sellEvidence(tx)
-    if not matched then return false end
-    local new = tx.baseline[tostring(matched.auctionId)] == nil
-    local sold = matched.activeQuantity == 0
-    local safe = new and not sold
-    tx.receiptAuctionId = new and matched.auctionId or 0
-    if not (S.verify and S.verify.recheck) then
-        local candidates = arr({ { auctionId = matched.auctionId, itemId = matched.itemId,
-            quantity = matched.quantity, unitPrice = matched.unitPrice } })
-        S.lastPost = { session = S.session, actionId = tx.actionId, safe = safe, cancelled = false,
-            sold = sold, auctions = safe and candidates or arr() }
-        S.lastPostBaseline = tx.baseline
-    end
-    local message = new and "已按完整挂单及成交证据核实发布。" or "已核实同价旧挂单数量增量；禁止定向撤回旧ID。"
-    if S.verify and S.verify.recheck then message = "只读复核已确认原发布交易；累计额度保留，仍保持暂停。" end
-    successTransaction(message)
-    return true
+    return confirmDelta()
 end
-local function refreshOwnedCache()
+
+local function refreshOwnedCache(skipBagUpdate)
     S.ownedComplete = false
     if AH.HasFullOwnedAuctionResults and not AH.HasFullOwnedAuctionResults() then return false end
     local rows, byID = {}, {}
@@ -1370,24 +1302,35 @@ local function refreshOwnedCache()
     S.ownedComplete = true
     S.ownedAt = type(AH.HasFullOwnedAuctionResults) == "function" and epoch() or nil
     if S.ownedAt then refreshSaleEvidence() end
+    local remaining = 0
     for id in pairs(affected) do
-        local it, rule = S.items[id], ruleByID(id)
+        local it = S.items[id]
         if it then
             it.ownedRevision = (it.ownedRevision or 0) + 1
-            invalidateMarket(it, rule and not rule.enabled)
-            if rule and rule.enabled then
-                S.refreshNeeded[id] = true
-                if soldOutReady(id) and S.strategyRefreshes then S.strategyRefreshes[id] = nil end
+            remaining = remaining + 1
+        end
+    end
+    if remaining > 0 then
+        -- Match the first rule for each changed item in one pass.
+        for _, rule in ipairs(DB.config.rules) do
+            local id = rule.itemId
+            if affected[id] and S.items[id] then
+                if rule.enabled then S.refreshNeeded[id] = true end
+                affected[id] = nil
+                remaining = remaining - 1
+                if remaining == 0 then break end
             end
         end
     end
-    updateBags()
+    if not skipBagUpdate then updateBags() end
     return true, changed
 end
+S.refreshOwnedCache = refreshOwnedCache
 local function newPostRow(auctionId)
     local post = S.lastPost
     if not post or post.session ~= S.session or not post.safe or post.cancelled or post.sold or #post.auctions ~= 1 then return nil end
     local expected = post.auctions[1]
+    if not S.cancelIdentitySafe(expected.itemId) then return nil end
     if expected.auctionId ~= auctionId or not S.lastPostBaseline or S.lastPostBaseline[tostring(auctionId)] ~= nil then return nil end
     local row = S.ownedByID[auctionId]
     if not row or row.status ~= 0 or row.itemId ~= expected.itemId or row.quantity < 1 or row.quantity > expected.quantity or row.unitPrice ~= expected.unitPrice then return nil end
@@ -1396,6 +1339,25 @@ end
 finishOwned = function()
     local op = S.op
     if not op or not refreshOwnedCache() then return end
+    S.recordReadReply()
+    if op.cancelRequest then
+        if op.cancelPost ~= S.lastPost or op.cancelRequest ~= S.ack or not S.running or monotime() >= op.cancelDeadline then
+            skipAttempt("撤单请求已变化或超时，未撤单。", false)
+            return
+        end
+        -- The creation receipt can precede the first owned list. Give a missing ID one
+        -- more read, never a second CANCELNEW or a replacement listing at the same price.
+        if not S.ownedByID[op.auctionId] and not op.rechecked then
+            op.recheckAt = op.recheckAt or monotime() + 2
+            S.notify = "新挂单尚未出现在列表中，等待再次核对原编号。"
+            return
+        end
+    end
+    local row = op.purpose == "cancelnew" and newPostRow(op.auctionId)
+    if op.purpose == "cancelnew" and not row then
+        skipAttempt("新挂单编号、数量、价格或在售状态未核实，未撤单。", false)
+        return
+    end
     S.op = nil
     if op.purpose == "verify" then
         local tx = DB.transaction
@@ -1407,7 +1369,6 @@ finishOwned = function()
                 event("cancel_target_sold", tx.itemId, tx.qty, tx.price, "撤单目标已售出，不能记为撤单成功。")
                 if tx.cancelNew and S.lastPost then S.lastPost.sold = true end
                 DB.transaction, DB.unknown, S.op, S.pending, S.armed = nil, nil, nil, nil, nil
-                deferItem(tx.itemId)
                 archiveFailure(tx, "target_sold", "撤单目标已售出，撤单未确认。")
                 S.phase, S.error, S.notify = "idle", "", "撤单目标已售出，本次跳过，原规则继续。"
                 if S.running then planAction() end
@@ -1417,16 +1378,16 @@ finishOwned = function()
             if not finishSellVerification() then retrySellVerification() end
         end
     elseif op.purpose == "cancelnew" then
-        local row = newPostRow(op.auctionId)
-        if not row then skipAttempt("本次新挂单白名单、数量或在售状态不匹配，未撤单。", false); return end
         setPending({ kind = "cancel", cancelNew = true, itemId = row.itemId, auctionId = row.auctionId, qty = row.quantity, price = row.unitPrice, generation = S.generation, validatedAt = monotime(), postActionId = S.lastPost.actionId })
         S.phase, S.notify = "ready", "本次新挂单已核实；等待ARM和真实按键，仅撤此新ID。"
     elseif op.purpose == "replan" then
         if S.running and #DB.config.rules > 0 then planAction() else S.phase = "idle" end
+    elseif S.scanActive and op.purpose == "target" then
+        S.queueItemSearch(S.currentItem)
     elseif S.scanActive then nextItem()
     else S.phase = "idle" end
 end
-local function itemMetadata(id)
+itemMetadata = function(id)
     local name, _, _, _, _, _, _, maxStack = C_Item.GetItemInfo(id)
     local it = item(id)
     if name then it.name = name end
@@ -1443,56 +1404,108 @@ requestItemNames = function()
         end
     end
 end
+S.queueItemSearch = function(id)
+    local it, key = itemMetadata(id), AH.MakeItemKey(id, 0, 0, 0)
+    if type(AH.GetItemKeyInfo) == "function" then
+        local ok, info = pcall(AH.GetItemKeyInfo, key)
+        if not ok or type(info) ~= "table" then
+            local pending = S.metadataRequest
+            if not pending or pending.id ~= id then S.metadataRequest = {id=id, deadline=monotime()+5} end
+            S.phase, S.notify = "scanning", "等待当前物品基础资料加载。"
+            return
+        end
+    end
+    S.metadataRequest = nil
+    readRequest("search", function()
+        local age = S.ownedAt and epoch() - S.ownedAt
+        if not S.ownedComplete or not age or age < 0 or age > 15 then
+            S.op = nil
+            requestOwned("target")
+            return
+        end
+        -- Bind the first page at dispatch. Owned listings can change while waiting for the API.
+        S.op.ownedRevision = it.ownedRevision or 0
+        S.recordReadCall("search")
+        if it.kind == "item" then AH.SendSellSearchQuery(key, {}, true)
+        else AH.SendSearchQuery(key, {}, true) end
+    end, {id=id,key=key,pages=0,resultKind=it.kind == "item" and "item" or "commodity"})
+end
+function S.deferPickup(rule)
+    if DB.config.autoPickup ~= true or not S.running or not S.ah or not rule.enabled or rule.sellEnabled ~= true
+        or not S.inventory or not S.inventory.mailCount or DB.unknown or DB.transaction or Market.active() then return false end
+    local id = rule.itemId
+    local quantity = S.inventory.mailCount(id) or 0
+    if (quantity <= 0 and not S.deliveryPending(id)) or S.probe(function() return bagItems(id, false, true) end) ~= 0 then
+        S.pickupRetry[id] = nil
+        return false
+    end
+    local now, retry = monotime(), S.pickupRetry[id]
+    if retry and retry.quantity == quantity then
+        -- A mailbox trip can take longer than the cooldown. Count from the resumed check.
+        retry.retryAt = retry.retryAt or now + 60
+        if now < retry.retryAt then return false end
+    end
+    item(id).bag, S.pickupRetry[id] = 0, nil
+    S.pickupWait = {id=id, quantity=quantity, deadline=now+10}
+    S.phase, S.notify = "idle", "背包无库存，等待桌面取件。"
+    return true
+end
+function S.searchCurrent()
+    local age = S.ownedAt and epoch() - S.ownedAt
+    if S.ownedComplete and age and age >= 0 and age <= 15 then S.queueItemSearch(S.currentItem)
+    else requestOwned("target") end
+end
 nextItem = function()
-    if M.busy() then S.scanActive = false; return end
-    if S.automationStopped or not S.scanActive then return end
-    if S.scanGeneration ~= S.generation then completeScan(); return end
+    if Market.busy() or S.automationStopped or S.stopMode or S.pickupWait or not S.scanActive then return end
+    if type(S.scanRules) ~= "table" or not whole(S.scanIndex, 0, #S.scanRules) then
+        S.scanActive = false
+        startScan()
+        return
+    end
     S.scanIndex = S.scanIndex + 1
     local rule = S.scanRules[S.scanIndex]
     if not rule then completeScan(); return end
-    if not itemReady(rule.itemId) then nextItem(); return end
-    local id = rule.itemId
-    local it = itemMetadata(id)
-    invalidateMarket(it, false)
-    local key = AH.MakeItemKey(id, 0, 0, 0)
-    readRequest("search", function()
-        if it.kind == "item" then AH.SendSellSearchQuery(key, {}, true)
-        else AH.SendSearchQuery(key, {}, true) end
-        S.queryTimes[#S.queryTimes + 1] = monotime()
-    end, { id = id, key = key, pages = 0, ownedRevision = it.ownedRevision or 0, resultKind = it.kind == "item" and "item" or "commodity" })
+    local same = DB.run and DB.run.cursorItemId == rule.itemId
+    S.currentItem = rule.itemId
+    S.itemBought, S.itemSold = same and DB.run.cursorBought == true or false, same and DB.run.cursorSold == true or false
+    if DB.run and S.running then
+        DB.run.cursorItemId, DB.run.cursorBought, DB.run.cursorSold = rule.itemId, S.itemBought, S.itemSold
+    end
+    if finishCompletedItem(rule.itemId) or S.deferPickup(rule) then return end
+    S.searchCurrent()
 end
 startScan = function(advanceCycle)
-    if M.busy() then return end
-    if not DB or S.automationStopped or DB.unknown or DB.transaction then return end
-    if S.op or S.send then S.rescan = true; return end
+    if Market.busy() or not DB or S.automationStopped or S.stopMode or DB.unknown or DB.transaction then return end
+    if S.op or S.send or S.pickupWait then return end
     if not S.ah then S.phase, S.notify = "wait", "请打开拍卖行。"; return end
-    M.recheck = nil
+    S.marketRecheck = nil
     ensureScanCycle(advanceCycle == true)
     clearPending()
-    S.error, S.scanActive, S.scanIndex, S.partialScan = "", true, 0, false
+    S.error, S.scanActive, S.scanIndex, S.intervalUntil = "", true, 0, nil
     S.scanRules = {}
-    for _, rule in ipairs(orderedRules()) do
-        if rule.enabled and itemReady(rule.itemId) then S.scanRules[#S.scanRules + 1] = rule
-        elseif not rule.enabled then invalidateMarket(item(rule.itemId), true) end
+    local cursor = S.running and DB.run and DB.run.cursorItemId
+    local first = 1
+    for index, rule in ipairs(DB.config.rules) do if rule.itemId == cursor then first = index; break end end
+    for index = first, #DB.config.rules do
+        local rule = DB.config.rules[index]
+        if rule.enabled then S.scanRules[#S.scanRules + 1] = rule end
     end
-    S.scanGeneration, S.rescan = S.generation, false
-    S.strategyRefreshes = {}
+    S.scanGeneration = S.generation
     if #S.scanRules == 0 then completeScan(); return end
-    S.notify = "正在读取自己的挂单并依次查价。"
+    S.notify = "正在读取自有挂单，随后逐物品查价并执行策略。"
     requestOwned("scan")
 end
 startTargetScan = function(id)
-    if M.busy() then return end
-    if M.recheck then startScan(); return end
-    if S.automationStopped or not itemReady(id) or S.op or S.send or DB.transaction or DB.unknown then return end
+    if Market.busy() or S.automationStopped or S.stopMode or S.op or S.send or DB.transaction or DB.unknown then return end
     local rule = ruleByID(id)
-    if not rule or not rule.enabled then return end
+    if not rule or not rule.enabled then serialFinish(); return end
+    S.marketRecheck = nil
+    if finishCompletedItem(id) then return end
     clearPending()
-    S.scanActive, S.scanIndex, S.partialScan = true, 0, true
-    S.scanRules, S.scanGeneration, S.rescan = { rule }, S.generation, false
-    S.notify = "目标行情超过15秒，正在重新核实 " .. item(id).name .. "。"
-    event("refresh", id, 0, 0, S.notify)
-    requestOwned("scan")
+    S.currentItem, S.scanActive = id, true
+    S.scanGeneration = S.generation
+    S.notify = "正在重新核实当前物品 " .. item(id).name .. "。"
+    requestOwned("target")
 end
 local function collectMarket(rows, commodity)
     local byPrice, levels, available, malformed, ownRowRank = {}, {}, 0, false, 0
@@ -1516,8 +1529,7 @@ local function collectMarket(rows, commodity)
             if (hasOwn or own > 0) and ownRowRank == 0 then ownRowRank = index end
             local level = byPrice[price]
             if not level then
-                level = { price = price, quantity = 0, own = 0, rowCount = 0, sellers = 0, sellersKnown = false, sellersLowerBound = 0,
-                    ownerSet = {}, ownersComplete = true }
+                level = { price = price, quantity = 0, own = 0, rowCount = 0, sellers = 0, sellersKnown = false, sellersLowerBound = 0 }
                 byPrice[price], levels[#levels + 1] = level, level
             end
             local sellers = row.totalNumberOfOwners
@@ -1526,30 +1538,46 @@ local function collectMarket(rows, commodity)
             level.rowCount = level.rowCount + 1
             level.quantity, level.own = level.quantity + quantity, level.own + own
             available = available + quantity - own
-            if level.rowCount == 1 then level.sellers, level.sellersKnown = sellersKnown and sellers or 0, sellersKnown end
-            local ownerSet, ownerCount, completeOwners = {}, 0, sellersKnown and type(row.owners) == "table"
-            if completeOwners then
-                for _, owner in ipairs(row.owners) do
-                    if type(owner) ~= "string" or owner == "" then completeOwners = false; break end
-                    if not ownerSet[owner] then ownerSet[owner], ownerCount = true, ownerCount + 1 end
+            if level.rowCount == 1 then
+                -- A single row's official seller count is exact even when names are truncated.
+                level.sellers, level.sellersKnown, level.firstOwnerRow = sellersKnown and sellers or 0, sellersKnown, row
+            else
+                local first = level.firstOwnerRow
+                local ownerRow, rowSellers, rowSellersKnown = row, sellers, sellersKnown
+                if first then
+                    level.ownerSet, level.ownersComplete, level.firstOwnerRow = {}, true, nil
+                    ownerRow, rowSellers = first, first.totalNumberOfOwners
+                    rowSellersKnown = whole(rowSellers, 1, first.quantity)
                 end
-                completeOwners = completeOwners and ownerCount == sellers and #row.owners == sellers
+                repeat
+                    local ownerSet, ownerCount = {}, 0
+                    local completeOwners = rowSellersKnown and type(ownerRow.owners) == "table"
+                    if completeOwners then
+                        for _, owner in ipairs(ownerRow.owners) do
+                            if type(owner) ~= "string" or owner == "" then completeOwners = false; break end
+                            if not ownerSet[owner] then ownerSet[owner], ownerCount = true, ownerCount + 1 end
+                        end
+                        completeOwners = completeOwners and ownerCount == rowSellers and #ownerRow.owners == rowSellers
+                    end
+                    level.ownersComplete = level.ownersComplete and completeOwners
+                    if completeOwners then for owner in pairs(ownerSet) do level.ownerSet[owner] = true end end
+                    if not first then break end
+                    first, ownerRow, rowSellers, rowSellersKnown = nil, row, sellers, sellersKnown
+                until false
             end
-            level.ownersComplete = level.ownersComplete and completeOwners
-            if completeOwners then for owner in pairs(ownerSet) do level.ownerSet[owner] = true end end
         end
     end
     table.sort(levels, function(a, b) return a.price < b.price end)
     for _, level in ipairs(levels) do
-        local ownerCount = 0
-        for _ in pairs(level.ownerSet) do ownerCount = ownerCount + 1 end
-        level.sellersLowerBound = math.max(level.sellersLowerBound, ownerCount)
         if level.rowCount > 1 then
+            local ownerCount = 0
+            for _ in pairs(level.ownerSet) do ownerCount = ownerCount + 1 end
+            level.sellersLowerBound = math.max(level.sellersLowerBound, ownerCount)
             level.sellers, level.sellersKnown = 0, level.ownersComplete
             if level.sellersKnown then level.sellers = ownerCount end
         end
         -- Seller identities are only used transiently for same-price deduplication.
-        level.ownerSet, level.ownersComplete = nil, nil
+        level.ownerSet, level.ownersComplete, level.firstOwnerRow = nil, nil, nil
     end
     return levels, available, malformed, ownRowRank, marketRows
 end
@@ -1565,40 +1593,35 @@ local function applyMarket(rule, it, levels, malformed, empty, ownRowRank)
         end
     end
     if empty then it.priceStatus = "empty"; return end
-    for index, level in ipairs(levels) do
-        local enoughQuantity = level.quantity >= rule.minQuantity
-        local enoughSellers = (level.sellersKnown and level.sellers or level.sellersLowerBound or 0) >= rule.minSellers
-        if rule.filterEnabled and enoughQuantity and not enoughSellers and not level.sellersKnown then it.priceStatus = "unknown"; return end
-        if not rule.filterEnabled or (enoughSellers and enoughQuantity) then
-            it.price, it.priceStatus, it.effectiveLevel = level.price, "valid", index
-            it.priceSellers, it.priceSellersLowerBound, it.priceQuantity, it.sellerCountKnown = level.sellers, level.sellersLowerBound or 0, level.quantity, level.sellersKnown
-            return
-        end
-        it.filteredLevels = it.filteredLevels + 1
-    end
-    it.priceStatus = #levels > 0 and "filtered" or "unknown"
+    local level = levels[1]
+    if level then
+        it.price, it.priceStatus, it.effectiveLevel = level.price, "valid", 1
+        it.priceSellers, it.priceSellersLowerBound, it.priceQuantity, it.sellerCountKnown = level.sellers, level.sellersLowerBound or 0, level.quantity, level.sellersKnown
+    else it.priceStatus = "unknown" end
 end
 local function readSearch(kind)
     local op = S.op
     if not op or op.kind ~= "search" or op.resultKind and op.resultKind ~= kind then return end
     local id, key = op.id, op.key
     if S.scanGeneration ~= S.generation then
+        S.readTiming = nil
         S.op = nil
         if S.scanActive then completeScan() end
         return
     end
     if (op.ownedRevision or 0) ~= (item(id).ownedRevision or 0) then
         -- A query begun before an owned-listing change cannot restore current ranking or prices.
-        S.op = nil
         S.refreshNeeded[id] = true
-        if S.scanActive then S.rescan = true; completeScan() end
+        recoverRead("查价期间自有挂单已变化，本次旧查询跳过。")
         return
     end
     local commodity = kind == "commodity"
+    S.recordReadReply()
     local full = commodity and AH.HasFullCommoditySearchResults(id) or (not commodity and AH.HasFullItemSearchResults(key))
     if not full then
         if op.pages >= 100 then recoverRead("本物品查询分页超限，暂时跳过。") return end
         readRequest("search", function()
+            S.recordReadCall("page")
             if commodity then AH.RequestMoreCommoditySearchResults(id) else AH.RequestMoreItemSearchResults(key) end
         end, { id = id, key = key, pages = op.pages + 1, ownedRevision = op.ownedRevision or 0, resultKind = kind })
         S.op = nil
@@ -1606,7 +1629,6 @@ local function readSearch(kind)
     end
     local it = itemMetadata(id)
     local rows, missing = {}, false
-    it.kind = kind
     local count = commodity and AH.GetNumCommoditySearchResults(id) or AH.GetNumItemSearchResults(key)
     if not whole(count, 0, 100000) then recoverRead("本物品行情数量不合法，暂时跳过。") return end
     for index = 1, count do
@@ -1617,20 +1639,20 @@ local function readSearch(kind)
         rows[index] = row
     end
     local levels, available, malformed, ownRowRank, marketRows = collectMarket(rows, commodity)
+    if missing or malformed then recoverRead("本物品行情不完整，保留上次完整行情并跳过。") return end
     local rule = ruleByID(id)
-    invalidateMarket(it, not rule or not rule.enabled)
-    it.at, it.scanSeq = epoch(), (it.scanSeq or 0) + 1
     if rule and rule.enabled and S.scanGeneration == S.generation then
-        it.levels, it.available, it.complete = levels, available, not (missing or malformed)
-        it.marketRows = marketRows
-        applyMarket(rule, it, levels, missing or malformed, count == 0, ownRowRank)
-        S.refreshNeeded[id] = not it.complete or nil
-        if not it.complete then deferItem(id); event("read_skipped", id, 0, 0, "行情不完整，本次跳过。") end
+        invalidateMarket(it, false)
+        it.kind, it.levels, it.available, it.complete = kind, levels, available, true
+        it.marketRows, it.at, it.scanSeq = marketRows, epoch(), (it.scanSeq or 0) + 1
+        applyMarket(rule, it, levels, false, count == 0, ownRowRank)
+        S.refreshNeeded[id] = nil
     end
     event("scan", id, available, it.price, commodity and "商品完整行情" or "普通物品行情（交易未支持）")
     S.op = nil
-    nextItem()
+    if S.running then S.scanActive = false; planAction() else nextItem() end
 end
+
 local function buyPlan(rule, it)
     if not rule.enabled or not rule.buyEnabled then return end
     local stage, index, remaining = currentBuyStage(rule)
@@ -1639,11 +1661,10 @@ local function buyPlan(rule, it)
     local left = math.min(stage.buyBatch, remaining)
     local money = math.min(DB.config.budget - committedSpent(), GetMoney())
     if left <= 0 or money <= 0 then return end
-    for _, level in ipairs(it.levels) do
-        if level.price > stage.buyMax then break end
-        local take = math.min(left - qty, math.max(0, level.quantity - level.own), math.floor((money - total) / level.price))
-        if take > 0 then qty, total = qty + take, total + take * level.price end
-        if qty >= left then break end
+    local level = it.levels[1]
+    if level and level.price == it.price and level.price <= stage.buyMax then
+        qty = math.min(left, math.max(0, level.quantity - level.own), math.floor(money / level.price))
+        total = qty * level.price
     end
     if qty > 0 then return { kind = "buy", itemId = rule.itemId, qty = qty, total = total, price = math.ceil(total / qty),
         generation = S.generation, buyStage = index, buyStagesSignature = buyStagesSignature(rule) } end
@@ -1659,11 +1680,6 @@ strategyDecision = function(rule, it)
     it.aheadQuantity, it.aheadQuantityKnown, it.strategyReferencePrice = 0, false, 0
     it.strategyState = rule.strategyEnabled and "unknown" or "disabled"
     it.strategyReason = rule.strategyEnabled and "等待完整、新鲜且一致的行情与自有挂单" or "未启用策略挂单"
-    if DB.scanCycle and type(DB.unconfirmedSellCycles) == "table"
-        and DB.unconfirmedSellCycles[tostring(rule.itemId)] == DB.scanCycle.id then
-        it.strategyState, it.strategyReason = "wait_interval", "本周期已有未确认上架，等待下个正常查价周期"
-        return false
-    end
     if not rule.strategyEnabled then return true end
     if not rule.enabled or not rule.sellEnabled or rule.sellBatch <= 0 or rule.maxListed <= 0 then
         it.strategyState, it.strategyReason = "limit", "卖出未启用或批量、在售上限为零"; return false
@@ -1715,7 +1731,7 @@ strategyDecision = function(rule, it)
         if not found then return false end
         it.aheadQuantity, it.aheadQuantityKnown, it.strategyReferencePrice = ahead, true, reference
         local target = sellPrice(rule, it)
-        if target and target < reference then it.strategyState, it.strategyReason = "follow_lower", "有效市价下降，按新价格跟挂一批"
+        if target and target < reference then it.strategyState, it.strategyReason = "follow_lower", "卖一价格下降，按新价格跟挂一批"
         elseif target and target == reference then
             local sameAhead = 0
             for _, row in ipairs(it.marketRows) do
@@ -1723,78 +1739,77 @@ strategyDecision = function(rule, it)
                 if row.price == reference then sameAhead = sameAhead + row.quantity end
             end
             it.strategyState = sameAhead > 0 and "append_batch" or "wait_sellout"
-            it.strategyReason = sameAhead > 0 and "同价有人排在前方，准备追加一批" or "本人位于有效价前方，等待全部售完"
+            it.strategyReason = sameAhead > 0 and "同价有人排在前方，准备追加一批" or "本人位于卖一价前方，等待全部售完"
         else it.strategyState, it.strategyReason = "wait_sellout", "当前没有合适跟挂价，等待全部售完" end
     end
     if total >= rule.maxListed or (it.bag or 0) <= 0 or not sellPrice(rule, it) then
         it.strategyState = "limit"
         it.strategyReason = total >= rule.maxListed and "已达在售上限" or (it.bag or 0) <= 0 and "背包没有可售库存"
-            or "有效售价未确认或低于设置底价"
+            or "卖一售价未确认或低于设置底价"
         return false
     end
     return it.strategyState ~= "wait_sellout"
 end
 planAction = function()
-    if M.busy() or M.recheck then return end
-    if not S.running or DB.unknown or DB.transaction or not S.ah then return end
-    if S.op or S.send or S.scanActive or S.pending and (S.pending.kind == "confirm" or S.pending.cancelNew) then return end
-    clearPending()
+    if Market.busy() or S.marketRecheck or not S.running or S.stopMode or S.automationStopped or DB.unknown or DB.transaction or not S.ah then return end
+    if S.op or S.send or S.scanActive or S.intervalUntil or S.pending then return end
     updateBags()
-    local refresh
-    for _, rule in ipairs(orderedRules()) do
-        local it = item(rule.itemId)
-        local strategyAllowsSell = strategyDecision(rule, it)
-        local candidate
-        if rule.enabled and itemReady(rule.itemId) and it.complete and it.kind == "commodity" then
-            candidate = buyPlan(rule, it)
-            if not candidate and strategyAllowsSell and rule.sellEnabled and rule.sellBatch > 0 and rule.maxListed > it.owned then
-                local price = sellPrice(rule, it)
-                if price then
-                    local _, location, stack = bagItems(rule.itemId, true)
-                    local qty = math.min(rule.sellBatch, rule.maxListed - it.owned, stack)
-                    if location and qty > 0 then candidate = { kind = "sell", itemId = rule.itemId, qty = qty, price = price, sellDuration = rule.sellDuration or DEFAULT_SELL_DURATION, generation = S.generation } end
-                end
-            end
-        end
-        if candidate and epoch() - it.at >= 0 and epoch() - it.at <= 15 then
-            S.pending = candidate
-            break
-        end
-        local stage = currentBuyStage(rule)
-        local wantsBuy = rule.buyEnabled and stage and stage.buyMax > 0 and stage.buyBatch > 0
-            and DB.config.budget > committedSpent()
-        local wantsSell = rule.sellEnabled and rule.sellBatch > 0 and rule.maxListed > it.owned and it.bag > 0
-            and not (DB.scanCycle and type(DB.unconfirmedSellCycles) == "table" and DB.unconfirmedSellCycles[tostring(rule.itemId)] == DB.scanCycle.id)
-            and (not rule.strategyEnabled or it.strategyState == "unknown")
-        if not refresh and rule.enabled and itemReady(rule.itemId) and it.kind == "commodity" and (candidate or
-            (wantsBuy or wantsSell) and (S.refreshNeeded[rule.itemId] or it.complete and
-                (epoch() - it.at > 15 or S.ownedAt and epoch() - S.ownedAt > 15)))
-            and not (S.strategyRefreshes and S.strategyRefreshes[rule.itemId]) then refresh = rule.itemId end
+    local id = S.currentItem
+    if not id then
+        -- Normal entry always searches the current item before choosing an action.
+        startScan(); return
     end
-    if not S.pending and refresh then
-        S.strategyRefreshes = S.strategyRefreshes or {}
-        S.strategyRefreshes[refresh] = true
-        startTargetScan(refresh); return
+    if finishCompletedItem(id) then return end
+    local rule, it = ruleByID(id), item(id)
+    if not rule or not rule.enabled or not it.complete or it.kind ~= "commodity" then serialFinish(); return end
+    if epoch() - it.at < 0 or epoch() - it.at > 15 or S.refreshNeeded[id] or not S.ownedAt or epoch() - S.ownedAt > 15 then startTargetScan(id); return end
+    local candidate = not S.itemBought and buyPlan(rule, it) or nil
+    if not candidate and not S.itemSold and strategyDecision(rule, it) and rule.sellEnabled and rule.sellBatch > 0 and rule.maxListed > it.owned then
+        local price = sellPrice(rule, it)
+        if price then
+            local _, location, stack = bagItems(id, true)
+            local qty = math.min(rule.sellBatch, rule.maxListed - it.owned, stack)
+            if location and qty > 0 then candidate = {kind="sell",itemId=id,qty=qty,price=price,
+                sellDuration=rule.sellDuration or DEFAULT_SELL_DURATION,generation=S.generation} end
+        end
     end
-    if S.pending then setPending(S.pending) end
-    S.phase = S.pending and "ready" or "idle"
-    S.notify = S.pending and "条件满足，等待绑定按键执行。" or "查价完成，等待下次扫描；普通物品只显示行情。"
+    if candidate then setPending(candidate); S.phase, S.notify = "ready", "当前物品条件满足，等待绑定按键执行。"
+    else serialFinish() end
 end
 completeScan = function()
+    local hadRules = S.scanRules and #S.scanRules > 0
     S.scanActive, S.op, S.send = false, nil, nil
-    if not S.partialScan then
-        local cycle = ensureScanCycle(false)
-        S.scan = epoch()
-        if not cycle.completed then cycle.completed, cycle.nextDue = true, epoch() + cycle.delay end
-        syncScanDue()
+    S.scan = epoch()
+    if S.running then
+        if DB.run then DB.run.cursorItemId = nil end
+        S.currentItem, S.scanRules, S.scanIndex = nil, nil, 0
+        ensureScanCycle(false, true)
+        -- The previous item's configured interval already elapsed before reaching here.
+        if hadRules then startScan() else S.phase, S.nextScan = "idle", monotime() + 3 end
+    else
+        S.currentItem, S.phase, S.notify = nil, "idle", "只读查价完成；当前暂停。"
     end
-    if S.rescan or S.scanGeneration ~= S.generation then S.rescan = false; startScan(); return end
-    if S.running then planAction() else S.phase, S.notify = "idle", "只读查价完成；当前暂停。" end
+    local timing = S.readTiming
+    if timing then
+        S.readTiming = nil
+        event("read_timing", 0, 0, 0, string.format(
+            "owned=%d search=%d pages=%d queue_ms=%.1f reply_ms=%.1f wakes=%d wake_ms=%.1f total_ms=%.1f completed_at=%.6f",
+            timing.owned or 0, timing.search or 0, timing.page or 0, timing.queue * 1000, timing.reply * 1000,
+            timing.wakes, timing.wake * 1000, (monotime() - timing.started) * 1000, GetTimePreciseSec()))
+    end
 end
 local function markSubmitted(tx, call)
+    S.observePendingDeposits()
     local cycle = tx.kind == "sell" and ensureScanCycle(false) or nil
     tx.actionId = S.pending.actionId
-    tx.sourceSession = S.session
+    tx.sourceSession, tx.runId = S.session, DB.run and DB.run.id or ""
+    tx.moneyBefore, tx.bagBefore = GetMoney(), tx.kind == "cancel" and 0 or bagItems(tx.itemId, false)
+    if not whole(tx.moneyBefore, 0, 9007199254740991) or not whole(tx.bagBefore, 0, 9007199254740991) then
+        skipAttempt("交易前钱包或背包数量无效，未提交。", false); return
+    end
+    S.invalidateDepositObservations()
+    if tx.kind == "sell" then tx.depositMoneyBefore = tx.moneyBefore end
+    tx.confirmUntil = monotime() + 10
     DB.transaction = tx
     if tx.kind == "sell" then
         DB.strategyPostCycle = DB.strategyPostCycle or {}
@@ -1804,12 +1819,15 @@ local function markSubmitted(tx, call)
     end
     S.pending, S.armed, S.op, S.phase = nil, nil, { kind = tx.kind, deadline = monotime() + 10 }, "wait"
     event(tx.kind .. "_sent", tx.itemId, tx.qty, tx.price, "已提交，等待服务器确认。")
-    call()
+    local ok = pcall(call)
+    if not ok then tx.serverError = "提交接口异常，等待实际变化确认" end
+    if tx.kind == "sell" and Mail then Mail.observe_deposit(tx, S.session) end
+    confirmDelta()
 end
 executeAction = function()
-    if not M.allowAction() then return end
+    if not S.marketAllowsAction() then return end
     local p = S.pending
-    if not p or not S.running or not S.ah or S.op or S.send or DB.unknown or DB.transaction then return end
+    if not p or not S.running or S.stopMode or S.automationStopped or not S.ah or S.op or S.send or DB.unknown or DB.transaction then return end
     if S.armed == p.actionId and monotime() > (S.armedUntil or 0) then
         if p.cancelNew then skipAttempt("定向撤单ARM已过期，动作未提交。", false)
         else clearPending(); startTargetScan(p.itemId) end
@@ -1824,12 +1842,22 @@ executeAction = function()
         S.notify = "自有挂单信息尚未完整，旧动作未提交；正在重新核实。"
         return
     end
-    if not canSend() then clearPending(); S.notify = "接口正在节流，动作确定未提交。"; startTargetScan(p.itemId); return end
+    if not canSend() then
+        if S.pending ~= p then return end
+        cancelOwnQuote()
+        resultFor(p.actionId, "not_sent")
+        clearPending()
+        S.apiResumeItem, S.apiResumeAuction = p.itemId, p.cancelNew and p.auctionId or nil
+        return
+    end
     if p.generation ~= S.generation then clearPending(); startScan(); return end
     local rule, it = ruleByID(p.itemId), item(p.itemId)
     local stage, remaining
     if not p.cancelNew then
         if not rule or not rule.enabled or it.kind ~= "commodity" or not it.complete then clearPending(); return end
+        if S.refreshNeeded[p.itemId] or (p.ownedRevision or 0) ~= (it.ownedRevision or 0) then
+            cancelOwnQuote(); clearPending(); startTargetScan(p.itemId); return
+        end
         if p.kind == "buy" or p.kind == "confirm" then
             stage, remaining = matchingBuyStage(rule, p)
             if not stage then clearPending(); S.notify = "买入阶段或配置已变化，旧动作未提交。"; return end
@@ -1841,12 +1869,12 @@ executeAction = function()
         local fresh = buyPlan(rule, it)
         if not fresh then clearPending(); planAction(); return end
         fresh.actionId = p.actionId
+        fresh.ownedRevision = p.ownedRevision
         S.pending, S.op, S.phase = nil, { kind = "quote", intent = fresh, deadline = monotime() + 10 }, "wait"
         event("quote_sent", fresh.itemId, fresh.qty, fresh.price, "已请求商品报价。")
         AH.StartCommoditiesPurchase(fresh.itemId, fresh.qty, fresh.price)
     elseif p.kind == "confirm" then
         if not quoteActive() or monotime() - p.quotedAt > 15 then
-            DB.scheduleAfter = p.itemId
             clearPending(); startTargetScan(p.itemId); return
         end
         if p.qty > stage.buyBatch or p.qty > remaining or committedSpent() + p.total > DB.config.budget or p.total > GetMoney() or p.total > stage.buyMax * p.qty then
@@ -1875,11 +1903,14 @@ executeAction = function()
             S.notify = "发布前数量或价格已改变，原动作未提交；重新查价后准备新动作。"
             return
         end
-        local deposit = AH.CalculateCommodityDeposit(p.itemId, duration, qty)
-        if not deposit or deposit > GetMoney() then skipAttempt("发布押金未知或金币不足，未发布。", false); return end
+        local deposit = S.probe(function() return AH.CalculateCommodityDeposit(p.itemId, duration, qty) end)
+        local depositMoneyBefore = S.probe(GetMoney)
+        if not whole(deposit, 0, 9007199254740991) or not whole(depositMoneyBefore, 0, 9007199254740991)
+            or deposit > depositMoneyBefore then skipAttempt("发布押金未知或金币不足，未发布。", false); return end
         local baseline = {}
         for _, row in ipairs(S.owned) do if row.itemId == p.itemId and row.status == 0 then baseline[tostring(row.auctionId)] = row.quantity end end
-        markSubmitted({ kind = "sell", itemId = p.itemId, qty = qty, price = price, sellDuration = p.sellDuration, baseline = baseline, at = epoch() }, function()
+        markSubmitted({ kind = "sell", itemId = p.itemId, qty = qty, price = price, sellDuration = p.sellDuration,
+            depositCopper = deposit, depositMoneyBefore = depositMoneyBefore, baseline = baseline, at = epoch() }, function()
             AH.PostCommodity(location, duration, qty, price)
         end)
     elseif p.kind == "cancel" then
@@ -1899,40 +1930,55 @@ executeAction = function()
     end
 end
 local function pause(preserveRun)
-    if M.active() then M.release("cancelled", "用户停止或暂停，采集已取消。") end
+    S.readTiming = nil
+    if not preserveRun then S.pickupRetry = {}
+    elseif S.pickupWait then S.pickupRetry[S.pickupWait.id] = S.pickupWait end
+    S.pickupWait = nil
+    if Reentry then Reentry.stop() end
+    if Mail then Mail.stop("用户停止或暂停，剩余物品保留。") end
+    if Merchant then Merchant.stop("stopped") end
+    Market.cancel("用户停止或暂停，采集已取消。")
     S.running, S.automationStopped, S.nextScan = false, true, 0
+    S.apiWaiting, S.apiWaitStarted, S.apiResumeItem, S.apiResumeAuction = false, nil, nil, nil
+    if S.stopMode ~= "stop" then S.stopMode = preserveRun and "pause" or "stop" end
     cancelOwnQuote()
     if S.op and S.op.kind == "quote" then resultFor(S.op.intent.actionId, "not_sent") end
     clearPending()
     if DB.run then
-        if preserveRun and not DB.run.runPaused then
-            DB.run.pauseRemaining = DB.scanCycle and math.max(0, DB.scanCycle.nextDue - epoch()) or nil
-        end
-        if not preserveRun then DB.run.pauseRemaining = nil end
-        DB.run.runningIntent = preserveRun == true
-        DB.run.runPaused = preserveRun == true
+        DB.run.runningIntent, DB.run.runPaused = preserveRun == true, preserveRun == true
+        DB.run.pauseRemaining = nil
+        if not preserveRun then DB.run.cursorItemId = nil end
     end
-    if DB.transaction then
-        if not recordUnconfirmedSell("停止时交易尚无确切反馈") then skipAttempt("停止时交易尚无确切反馈", true) end
-    elseif DB.unknown and not S.fatalError then
-        archiveFailure(nil, "unconfirmed", "停止时旧未决标记按单次失败归档")
-        DB.unknown = nil
-    end
-    S.op, S.send, S.scanActive, S.verify, S.rescan = nil, nil, false, nil, false
-    S.readResume, S.readRetryAt, S.readDeferredUntil, S.attemptRetryAt = false, nil, nil, nil
+    S.scanActive, S.readResume, S.intervalUntil, S.metadataRequest = false, false, nil, nil
     S.closedActionId, S.cancelledReadActionId, S.armed = nil, nil, nil
-    S.phase = DB.unknown and "error" or "idle"
-    S.notify = preserveRun and "本轮已暂停；进度与额度保留，自动查价、分页、交易准备和重试均已取消。"
-        or "已停止；自动查价、分页、交易准备和重试均已取消。"
+    if DB.transaction then
+        S.draining, S.phase, S.notify = true, "wait", "正在收尾已提交订单；确认或记录异常后停止。"
+        confirmDelta()
+    else
+        S.op, S.send, S.verify = nil, nil, nil
+        DB.unknown = nil
+        finishStop()
+    end
+end
+function S.reentryContext()
+    return {ah=S.ah, paused=S.automationStopped and not S.running and DB.run and DB.run.runPaused == true,
+        blocked=not not (S.fatalError or S.op or S.send or S.scanActive or S.pending
+        or S.armed or S.verify or S.draining or DB.unknown or DB.transaction or Market.active()
+        or Mail and Mail.busy() or Merchant and Merchant.busy())}
 end
 local function parseConfig(fields)
-    if #fields ~= 6 and #fields ~= 7 then return nil, "CONFIG字段数量错误。" end
+    if #fields ~= 6 and #fields ~= 7 and #fields ~= 9 and #fields ~= 10 then return nil, "CONFIG字段数量错误。" end
+    if #fields == 10 and fields[10] ~= "0" and fields[10] ~= "1" then return nil, "自动取件开关无效。" end
     local interval, budget = integer(fields[4], 30, 86400), integer(fields[5], 0, 100000000)
     local intervalMax = interval
-    if #fields == 7 then intervalMax = integer(fields[7], 30, 86400) end
+    if #fields >= 7 then intervalMax = integer(fields[7], 30, 86400) end
     if not interval or not budget or not intervalMax or intervalMax < interval then return nil, "扫描周期或预算不合法。" end
+    local itemMin, itemMax = 1, 3
+    if #fields >= 9 then
+        itemMin, itemMax = integer(fields[8], 1, 86400), integer(fields[9], 1, 86400)
+        if not itemMin or not itemMax or itemMax < itemMin then return nil, "逐物品间隔须为1至86400秒的整数，最长不能小于最短。" end
+    end
     local raw, rules, seen = fields[6] == "" and {} or split(fields[6], ";"), {}, {}
-    if #raw > 30 then return nil, "规则最多30条。" end
     local names = { "itemId", "buyMax", "buyBatch", "buyCap", "sellMin", "sellFallback", "sellBatch", "maxListed", "cancelBelow", "cancelUndercut", "enabled", "buyEnabled", "sellEnabled", "sellMode", "minSellers", "minQuantity", "filterEnabled", "strategyEnabled", "strategyThreshold", "sellDuration" }
     for _, text in ipairs(raw) do
         local values, rule = split(text, ","), {}
@@ -1974,7 +2020,8 @@ local function parseConfig(fields)
         if seen[rule.itemId] then return nil, "物品ID重复。" end
         seen[rule.itemId], rules[#rules + 1] = true, rule
     end
-    return { interval = interval, interval_max = intervalMax, budget = budget, rules = rules }
+    return { budget = budget, rules = rules, autoPickup = fields[10] == "1",
+        item_interval_min = itemMin, item_interval_max = itemMax }
 end
 local function recoveryNumber(text, low, high)
     if type(text) ~= "string" or #text > 16 or not text:match("^%d+$") then return end
@@ -2100,7 +2147,6 @@ local function recoverState(fields, request, wire)
     local boughtHigh = {}
     if fields[22] ~= "" then
         local entries = split(fields[22], ";")
-        if #entries > 30 then return reject("恢复物品计数超过30项。") end
         for _, entry in ipairs(entries) do
             local pair = split(entry, ",")
             local id, qty = recoveryNumber(pair[1], 1, 10000000), recoveryNumber(pair[2], 0, 1000000000000000)
@@ -2135,56 +2181,272 @@ local function recoverState(fields, request, wire)
     DB.transaction, DB.unknown, DB.unconfirmedSellCycles = nil, nil, {}
     if DB.unconfirmedSell then DB.unconfirmedSell.released = true end
     S.op, S.send, S.pending, S.armed, S.verify, S.closedActionId, S.cancelledReadActionId = nil, nil, nil, nil, nil, nil, nil
-    S.lastPost, S.lastPostBaseline, S.running, S.scanActive, S.rescan = nil, nil, false, false, false
-    S.readRecoveryCount, S.readDeferredUntil, S.readRetryAt, S.readResume, S.manualUntil = 0, nil, nil, false, nil
+    S.lastPost, S.lastPostBaseline, S.running, S.scanActive = nil, nil, false, false
+    S.readResume = false
     S.generation, S.ownedComplete, S.error, S.phase = S.generation + 1, false, "", "idle"
-    S.refreshNeeded, S.strategyRefreshes = {}, {}
+    S.refreshNeeded = {}
     for _, rule in ipairs(DB.config.rules) do invalidateMarket(item(rule.itemId), not rule.enabled) end
     S.notify = "已归档并解除异常；未知买入按本次失败处理，不占用额度，已确认计数保留。"
     return true
 end
-local function command(text, background, normalized)
-    if #text > 16000 or text:find("[^ -~]") then S.error = "命令必须是长度受限的ASCII文本。"; return end
+function S.unhex(value)
+    if type(value) ~= "string" or #value % 2 ~= 0 or value:find("[^0-9a-f]") then return nil end
+    return (value:gsub("..", function(pair) return string.char(tonumber(pair, 16)) end))
+end
+function S.bulkCommand(fields, wire)
+    local request, action, transfer = fields[2], fields[3], fields[4]
+    local function reject(message) S.error = message; return nil end
+    if #wire > 8192 or not transfer or #transfer > 64 or not transfer:match("^[%w_-]+$") then
+        return reject("分块传输包超过范围或编号无效。")
+    end
+    if S.bulkStage and monotime() > S.bulkStage.expires then S.bulkStage = nil end
+    if action == "BULKBEGIN" then
+        local positions = {CONFIG=6, RECOVER=22, GUARDIANRESTORE=23}
+        local position, revision, header = positions[fields[5]], integer(fields[7], 0, 9007199254740991), S.unhex(fields[8])
+        if #fields ~= 8 or not position or not revision or fields[6] ~= S.session or revision ~= S.generation
+            or not header or header:find("[^ -~]") then return reject("分块传输会话、版本或字段无效。") end
+        local values = split(header, "|")
+        if values[1] ~= "WAA1" or values[3] ~= fields[5] or values[position] ~= ""
+            or not values[2] or #values[2] > 64 or not values[2]:match("^[%w_-]+$") then
+            return reject("分块传输目标命令无效。")
+        end
+        if S.running or S.draining then return reject("运行或收尾期间禁止准备规则或恢复数据。") end
+        if S.bulkStage then return reject("已有未完成分块传输，请先取消或等待过期。") end
+        S.bulkStage = {id=transfer, session=S.session, revision=revision, fields=values, position=position,
+            chunks={}, sequence=0, expires=monotime()+60}
+    elseif action == "BULKABORT" then
+        if #fields ~= 4 then return reject("分块取消字段无效。") end
+        if S.bulkStage and S.bulkStage.id == transfer then S.bulkStage = nil end
+    else
+        local stage = S.bulkStage
+        if not stage or stage.id ~= transfer or stage.session ~= S.session or stage.revision ~= S.generation then
+            return reject("分块传输已失效，原配置未变更。")
+        end
+        if action == "BULKPART" then
+            local sequence, value = integer(fields[5], 1, 9007199254740991), S.unhex(fields[6])
+            if #fields ~= 6 or not sequence or not value or value:find("[^ -~]") then return reject("分块内容无效。") end
+            if sequence == stage.sequence then
+                if value ~= stage.last then return reject("同一分块序号对应不同内容。") end
+            elseif sequence == stage.sequence + 1 then
+                stage.chunks[#stage.chunks+1], stage.sequence, stage.last = value, sequence, value
+            else return reject("分块顺序不完整，未提交配置。") end
+            stage.expires = monotime()+60
+        elseif action == "BULKCOMMIT" then
+            local parts, count = integer(fields[5], 0, 9007199254740991), integer(fields[6], 0, 10000000)
+            if #fields ~= 7 or not parts or not count or parts ~= stage.sequence or request ~= stage.fields[2] then
+                return reject("分块提交编号或总数无效。")
+            end
+            local value = table.concat(stage.chunks)
+            local actual = value == "" and 0 or #split(value, ";")
+            if actual ~= count or adler32(value) ~= fields[7] then return reject("分块内容不完整，原配置未变更。") end
+            stage.fields[stage.position] = value
+            S.bulkStage = nil
+            return table.concat(stage.fields, "|")
+        else return reject("未知分块命令。") end
+    end
+    S.ack, S.error = request, ""
+end
+function S.statePage()
+    local export = S.stateExport
+    if not export then return nil end
+    if export.session ~= S.session or export.revision ~= S.generation or monotime() > export.expires then
+        S.stateExport = nil; return nil
+    end
+    local frozen, offset, rows = export.value, export.offset, arr()
+    for index=offset+1,math.min(offset+32,#frozen.items) do rows[#rows+1]=frozen.items[index] end
+    local value = {token=export.token, offset=offset, total=#frozen.items, items=rows}
+    if frozen.guardian then
+        local meta = {}
+        for key, entry in pairs(frozen.guardian) do if key ~= "rows" then meta[key]=entry end end
+        meta.rows, meta.complete = arr(), false
+        for index=offset+1,math.min(offset+32,#frozen.guardian.rows) do meta.rows[#meta.rows+1]=frozen.guardian.rows[index] end
+        value.guardian = meta
+    end
+    if offset == 0 then
+        local base = {}
+        for key, entry in pairs(frozen) do if key ~= "items" and key ~= "guardian" and key ~= "execution" then base[key]=entry end end
+        base.items, base.stateComplete = arr(), false
+        base.execution = {itemId=frozen.execution.itemId, stage=frozen.execution.stage, states={},
+            stopMode=frozen.execution.stopMode, draining=frozen.execution.draining}
+        if value.guardian then
+            base.guardian = {}
+            for key, entry in pairs(value.guardian) do base.guardian[key]=entry end
+            base.guardian.rows = arr()
+        end
+        value.base = base
+    end
+    return value
+end
+local function command(text, background, normalized, assembled)
+    if (not assembled and #text > 16000) or text:find("[^ -~]") then S.error = "命令必须是长度受限的ASCII文本。"; return end
     if not normalized then text = text:gsub("||", "|") end
     local fields = split(text, "|")
-    if fields[1] ~= "WAA1" or not fields[2] or #fields[2] > 64 or not fields[2]:match("^[%w_-]+$") then S.error = "协议或请求ID错误。"; return end
+    local requestLimit = (fields[3] == "VIALBUY" or fields[3] == "VIALACK") and 128 or 64
+    if fields[1] ~= "WAA1" or not fields[2] or #fields[2] > requestLimit or not fields[2]:match("^[%w_-]+$") then S.error = "协议或请求ID错误。"; return end
     local request, action = fields[2], fields[3]
+    if action and action:match("^BULK") then
+        local wire = S.bulkCommand(fields, text)
+        if wire then command(wire, background, true, true) end
+        return
+    end
+    if S.bulkStage and monotime() > S.bulkStage.expires then S.bulkStage = nil end
+    if action == "STOP" or action == "PAUSE" or action == "HOLDALL" then
+        S.bulkStage, S.stateExport = nil, nil
+    elseif (action == "START" or action == "RESUME" or action == "CONFIG") and S.bulkStage then
+        S.error = "配置分块尚未完整提交，禁止执行半份规则。"; return
+    end
+    if action == "ITEMPAGE" then
+        local offset = #fields == 4 and integer(fields[4], 0, math.max(0, #DB.config.rules - 1))
+        if not offset then S.error = "物品分页偏移无效。"; return end
+        S.itemOffset, S.ack, S.error = offset, request, ""; return
+    end
+    if action == "STATEBEGIN" then
+        if #fields ~= 3 then S.error = "完整状态导出字段数量无效。"; return end
+        local value = snapshot(true)
+        S.stateExport = {token=request, session=S.session, revision=S.generation, value=value, offset=0, expires=monotime()+60}
+        S.ack, S.error = request, ""; return
+    elseif action == "STATEPAGE" or action == "STATEEND" then
+        local value = S.stateExport
+        if not value or fields[4] ~= value.token or value.session ~= S.session or value.revision ~= S.generation
+            or monotime() > value.expires then S.error = "完整状态导出已失效，请重新读取。"; return end
+        if action == "STATEEND" and #fields == 4 then S.stateExport = nil
+        elseif action == "STATEPAGE" and #fields == 5 then
+            local offset = integer(fields[5], 0, math.max(0, #value.value.items - 1))
+            if not offset or offset % 32 ~= 0 then S.error = "完整状态分页偏移无效。"; return end
+            value.offset, value.expires = offset, monotime()+60
+        else S.error = "完整状态分页字段无效。"; return end
+        S.ack, S.error = request, ""; return
+    end
     if action == "CHALLENGE" then
         if #fields ~= 4 or #fields[4] ~= 32 or not fields[4]:match("^[0-9a-f]+$") then S.receiverReject = "invalid_challenge"; return end
         S.challenge = fields[4]
         return
     end
-    if request == S.ack and action ~= "RECOVER" then return end
-    if action == "MARKETSTART" or action == "MARKETPAGE" or action == "MARKETEND" then
-        local expected = action == "MARKETPAGE" and 5 or action == "MARKETEND" and 4 or 3
-        if #fields ~= expected then M.error = "行情命令字段数量错误。"; return end
-        if action == "MARKETSTART" then
-            if not M.start(request) then return end
-        else
-            if fields[4] ~= M.scanId then M.error = "行情采集编号不匹配，未更改当前采集。"; return end
-            if action == "MARKETPAGE" then
-                local page = integer(fields[5], 1, math.max(1, math.ceil(#M.rows / 256)))
-                if not page or M.status ~= "complete" or monotime() >= (M.leaseUntil or 0) then
-                    M.error = "行情页无效、尚未完成或租约已过期。"; return
-                end
-                M.page = page
-            elseif M.active() then M.release("idle", "") end
-        end
+    if request == S.ack and action ~= "RECOVER" and action ~= "GUARDIANRESTORE" then return end
+    if action == "INVENTORY" and #fields == 3 then
+        local ok, updated = pcall(S.inventory and S.inventory.refresh)
+        S.inventoryRefresh = ok and updated and request or ""
         S.ack = request
         return
     end
-    if M.busy() and action ~= "STOP" and action ~= "PAUSE" and action ~= "HOLD" and action ~= "HOLDALL"
-        and not (action == "ARM" and M.allowAction()) then
-        S.notify = "全市场采集占用中，请先结束采集再更改助手操作。"; return
+    if action == "GUARDIANRESTORE" then
+        if not Guardian then S.error = "守护恢复模块不可用，请更新插件并重载。"; return end
+        local blocked = not not (S.running or S.fatalError or S.stopMode or S.op or S.send or S.scanActive
+            or S.pending or S.armed or S.verify or S.draining or S.metadataRequest or Market.active()
+            or Mail and Mail.busy() or Merchant and Merchant.busy())
+        local ok, value, duplicate = Guardian.restore(fields, text, {db=DB, session=S.session,
+            configAck=S.configAck, ah=S.ah, blocked=blocked, settle=settleOldAttempt})
+        if not ok then S.error = value; return end
+        if not duplicate then
+            if Reentry then Reentry.stop() end
+            S.running, S.scanActive, S.readResume, S.ownedComplete = false, false, false, false
+            S.currentItem, S.itemBought, S.itemSold = DB.run.cursorItemId, DB.run.cursorBought, DB.run.cursorSold
+            S.scanRules, S.scanIndex, S.intervalUntil, S.lastPost, S.lastPostBaseline = nil, 0, nil, nil, nil
+            S.closedActionId, S.cancelledReadActionId, S.refreshNeeded, S.phase = nil, nil, {}, "idle"
+            for _, rule in ipairs(DB.config.rules) do invalidateMarket(item(rule.itemId), not rule.enabled) end
+            syncScanDue()
+        end
+        S.ack, S.error, S.notify = request, "", "守护检查点已恢复；原轮次、额度与进度保留，等待桌面校验后继续。"
+        return
     end
-    if action == "ARM" then
+    if action == "REOPENAH" then
+        if #fields ~= 3 then S.error = "恢复拍卖行命令字段数量错误。"; return end
+        if not Reentry then S.error = "恢复拍卖行模块不可用，请更新插件并重载。"; return end
+        local ok, err = Reentry.prepare(request, S.reentryContext())
+        local waiting = Reentry.snapshot().preparingRequest == request
+        S.error, S.notify = ok and "" or err, ok and (waiting and "正在等待游戏核验新建目标宏。" or "临时目标键已准备，等待选择拍卖师。") or err
+        S.ack = request
+        return
+    end
+    if action == "ANOMALYPAGE" then
+        local offset = #fields == 4 and integer(fields[4], 0, 100000000000) or nil
+        if not offset then S.error = "异常分页偏移无效。"; return end
+        S.anomalyOffset = offset < #(DB.anomalies or {}) and offset or 0
+        S.ack, S.error = request, ""
+        return
+    end
+    if action == "VIALSCAN" or action == "VIALBUY" or action == "VIALACK" then
+        if not Merchant then S.notify = "请安装更新和平插件并重载后使用商店买瓶。"; return end
+        local blocked = not not (S.running or S.op or S.send or S.scanActive or S.pending or S.armed
+            or Market.active() or DB.transaction or DB.unknown or Mail and Mail.busy())
+        Merchant.command(request, action, fields, {now=monotime(), session=S.session, blocked=blocked})
+        S.ack = request
+        return
+    end
+    if action == "MAILSCAN" or action == "MAILTAKE" or action == "MAILMONEY" then
+        if not Mail then S.notify = "请安装更新和平插件并重载后使用邮箱助手。"; return end
+        local blocked = not not (S.running or S.op or S.pending or S.armed or Market.active() or DB.transaction or DB.unknown
+            or Merchant and Merchant.busy())
+        Mail.command(request, action, fields, {now=monotime(), session=S.session, blocked=blocked})
+        -- Transport acknowledgement means handled; mailbox receipts decide success.
+        S.ack = request
+        return
+    end
+    local function reject(message)
+        if action == "CANCELNEW" then
+            -- Bind the refusal to its request. Global errors would also block the next unrelated ARM.
+            S.ack = request
+            S.cancelNewRejection = {request=request, message=message}
+        else
+            S.notify = message
+        end
+    end
+    if Mail and Mail.busy() and action ~= "STOP" and action ~= "PAUSE" and action ~= "HOLD" and action ~= "HOLDALL" then
+        return reject("邮箱操作尚未完成，请等待或停止后再操作拍卖。")
+    end
+    if Merchant and Merchant.busy() and action ~= "STOP" and action ~= "PAUSE" and action ~= "HOLD" and action ~= "HOLDALL" then
+        return reject("商店购买尚未确认，请等待或停止后再操作。")
+    end
+    if action == "MARKETSTART" or action == "MARKETPAGE" or action == "MARKETEND" then
+        if Market.command(action, request, fields) then S.ack = request end
+        return
+    end
+    if Market.busy() and action ~= "STOP" and action ~= "PAUSE" and action ~= "HOLD" and action ~= "HOLDALL"
+        and not (action == "ARM" and S.marketAllowsAction()) then
+        return reject("全市场采集占用中，请先结束采集再更改助手操作。")
+    end
+    if action == "CANCELNEW" then
+        if #fields ~= 4 then return reject("定向撤单命令字段数量错误。") end
+    elseif action == "ARM" then
         if (background and #fields ~= 6) or (not background and #fields ~= 4 and #fields ~= 6) then S.error = "后台ARM必须包含会话和挑战值。"; return end
     elseif action == "RECOVER" then
         if #fields ~= 22 then S.error = "恢复命令字段数量错误。"; return end
-    elseif action ~= "CONFIG" and #fields ~= ((action == "CANCELNEW" or action == "RESUME" or action == "HOLD") and 4 or 3) then S.error = "命令字段数量错误。"; return end
+    elseif action == "RESOLVEANOMALY" then
+        if #fields ~= 6 then S.error = "异常处理命令字段数量错误。"; return end
+    elseif action ~= "CONFIG" and #fields ~= ((action == "RESUME" or action == "HOLD") and 4 or 3) then S.error = "命令字段数量错误。"; return end
     if action == "RECOVER" then
         if not recoverState(fields, request, text) then return end
+    elseif action == "RESOLVEANOMALY" then
+        local source, id, resolution = fields[4], fields[5], fields[6]
+        if source == "" or #source > 128 or not id:match("^%d+$") or (resolution ~= "success" and resolution ~= "failure") then
+            S.error = "异常处理参数无效。"; return
+        end
+        local found
+        for index, value in ipairs(DB.anomalies or {}) do
+            if value.sourceSession == source and value.actionId == id then
+                if found then S.error = "异常订单身份重复，未修改。"; return end
+                found = index
+            end
+        end
+        local identity = source .. ":" .. id
+        DB.resolvedAnomalies = DB.resolvedAnomalies or {}
+        if found then
+            local value = DB.anomalies[found]
+            local original = value.transaction or value
+            if value.kind == "sell" and not whole(original.createdAuctionId, 1, 9007199254740991) then
+                DB.ambiguousSellItems = DB.ambiguousSellItems or {}
+                DB.ambiguousSellItems[tostring(value.itemId)] = true
+            end
+            if resolution == "success" then S.accountTransaction(value.transaction or value, true) end
+            DB.resolvedAnomalies[identity] = resolution
+            table.remove(DB.anomalies, found)
+            event("anomaly_resolved", value.itemId, value.qty, value.price, resolution)
+        elseif not DB.resolvedAnomalies[identity] then
+            S.error = "找不到指定身份的异常订单，未更改其他订单。"; return
+        end
+        DB.anomalyResolution = {request=request,sourceSession=source,actionId=id,status=DB.resolvedAnomalies[identity]}
     elseif action == "CONFIG" then
+        if S.running or S.draining or DB.transaction then S.error = "运行或收尾期间禁止修改规则，请暂停后编辑。"; return end
         local config, err = parseConfig(fields)
         if not config then S.error, S.notify = err, err; return end
         if DB.transaction then S.error = "交易结果待确认，配置未变更。"; return end
@@ -2204,9 +2466,7 @@ local function command(text, background, normalized)
         S.generation = S.generation + 1
         S.configAck = request
         S.notify = "规则已完整验证并应用；预算计数保留。"
-        if S.running then
-            if S.op or S.send then S.rescan = true else startScan() end
-        elseif not S.op and not S.send then S.phase = "idle" end
+        if not S.op and not S.send then S.phase = "idle" end
     elseif action == "RECHECK" then
         if S.running or not S.ah or S.op or S.send or S.scanActive or S.pending then S.error = "复核仅允许暂停、拍卖行已打开且无正在执行的操作。"; return end
         local tx = DB.transaction
@@ -2224,12 +2484,19 @@ local function command(text, background, normalized)
     elseif action == "CANCELNEW" then
         local textId = fields[4]
         local auctionId = textId and tonumber(textId)
-        if not textId or not textId:match("^%d+$") or #textId > 16 or not auctionId or auctionId < 1 or auctionId > 9007199254740991 or auctionId ~= math.floor(auctionId) then S.error = "拍卖ID不合法。"; return end
-        if not S.running or not S.ah or S.phase ~= "idle" or S.pending or S.op or S.send or S.scanActive or DB.unknown or DB.transaction then S.error = "定向撤单仅允许运行且空闲时排队。"; return end
+        if not textId or not textId:match("^%d+$") or #textId > 16 or not auctionId or auctionId < 1 or auctionId > 9007199254740991 or auctionId ~= math.floor(auctionId) then return reject("拍卖ID不合法。") end
+        if not S.running or not S.ah or S.automationStopped or S.stopMode or S.verify or DB.unknown or DB.transaction then
+            return reject("定向撤单需要拍卖行打开、助手运行且没有未决交易。")
+        end
+        if S.pending or S.op or S.send or S.scanActive or (S.phase ~= "idle" and S.phase ~= "interval") then
+            return reject("助手正在查询或已有待执行动作，定向撤单未排队。")
+        end
         local post = S.lastPost
-        if not post or post.session ~= S.session or not post.safe or post.cancelled or post.sold or #post.auctions ~= 1 or post.auctions[1].auctionId ~= auctionId or not S.lastPostBaseline or S.lastPostBaseline[tostring(auctionId)] ~= nil then S.error = "该ID不在本次会话的唯一新增挂单白名单。"; return end
+        if not post or post.session ~= S.session or not post.safe or post.cancelled or post.sold or #post.auctions ~= 1 or post.auctions[1].auctionId ~= auctionId or not S.lastPostBaseline or S.lastPostBaseline[tostring(auctionId)] ~= nil then return reject("该ID不在本次会话的唯一新增挂单白名单。") end
+        S.cancelNewRejection = nil
         S.notify = "正在刷新自己的挂单，验证定向撤单目标。"
-        requestOwned("cancelnew", auctionId)
+        requestOwned("cancelnew", auctionId, { purpose = "cancelnew", auctionId = auctionId,
+            cancelRequest = request, cancelPost = post, cancelDeadline = monotime() + 10 })
     elseif action == "ARM" then
         local id = fields[4]
         if #fields == 6 and (fields[5] ~= S.session or fields[6] ~= S.challenge or #fields[6] ~= 32) then S.error = "ARM会话或挑战值已失效。"; return end
@@ -2254,12 +2521,13 @@ local function command(text, background, normalized)
         end
     elseif action == "START" then
         if S.fatalError then S.error = "插件发生致命错误，请排除资源或持久化问题后重载。"; return end
-        if S.running and DB.transaction and not DB.unknown then S.error = "当前交易仍在等待本次反馈，请稍后。"; return end
+        if S.draining or DB.transaction then S.error = "已提交交易正在收尾，请稍后。"; return end
         if DB.unknown or DB.transaction then settleOldAttempt("开始前将旧未决按单次失败归档") end
         if not DB.run or DB.run.startRequest ~= request then
             beginRun(request)
+            S.stopMode, S.draining, S.currentItem, S.scanRules, S.itemBought, S.itemSold = nil, false, nil, nil, false, false
             ensureScanCycle(false, true)
-            S.readRecoveryCount, S.readDeferredUntil, S.readRetryAt, S.readResume = 0, nil, nil, nil
+            S.readResume = nil
             S.running, S.error, S.automationStopped = true, "", false
             startScan()
         end
@@ -2268,7 +2536,7 @@ local function command(text, background, normalized)
         if not validRun(DB.run) or fields[4] ~= DB.run.id or DB.run.runningIntent == false then
             S.error = "恢复轮次不匹配或本轮已明确结束，未重置额度。"; return
         end
-        if S.running and DB.transaction and not DB.unknown then S.error = "当前交易仍在等待本次反馈，请稍后。"; return end
+        if S.draining or DB.transaction then S.error = "已提交交易正在收尾，请稍后。"; return end
         if DB.unknown or DB.transaction then settleOldAttempt("恢复前将旧未决按单次失败归档") end
         local recoverError = S.running and S.phase == "error"
         if recoverError then abandonRead("正在恢复未提交查询。") end
@@ -2278,6 +2546,7 @@ local function command(text, background, normalized)
             if wasPaused and DB.scanCycle and whole(DB.run.pauseRemaining, 0, 86400) then
                 DB.scanCycle.nextDue = epoch() + DB.run.pauseRemaining
             end
+            S.stopMode, S.draining = nil, false
             S.running, S.error, DB.run.runningIntent, S.automationStopped = true, "", true, false
             DB.run.runPaused, DB.run.pauseRemaining = false, nil
             S.readResume = false
@@ -2292,12 +2561,16 @@ local function command(text, background, normalized)
     elseif action == "HOLDALL" then
         -- Stopping automation is independent of owning a resumable trade run.
         pause(validRun(DB.run) and DB.run.runningIntent ~= false)
-    elseif action == "PAUSE" or action == "STOP" then pause()
+    elseif action == "PAUSE" then pause(validRun(DB.run) and DB.run.runningIntent ~= false)
+    elseif action == "STOP" then S.stopMode = "stop"; pause()
     elseif action == "SCAN" then
         if DB.run and DB.run.runPaused then S.error = "本轮暂停中，请明确点击继续后查价。"; return end
         if DB.unknown or DB.transaction then S.error = "未决交易状态下禁止新扫描。"; return end
-        S.readRecoveryCount, S.readDeferredUntil, S.readRetryAt, S.readResume = 0, nil, nil, nil
-        S.automationStopped = false
+        S.readResume = nil
+        S.automationStopped, S.stopMode = false, nil
+        if S.ah and not S.running and not Market.busy() and not S.op and not S.send then
+            S.readTiming = { started = monotime(), queue = 0, reply = 0, wakes = 0, wake = 0 }
+        end
         startScan()
     elseif action == "RESET" then
         if S.running or DB.transaction and not DB.unknown then S.error = "仅允许暂停且已人工核验后重置。"; return end
@@ -2314,10 +2587,27 @@ local function currentInputFocus()
     return GetCurrentKeyBoardFocus(), true
 end
 local focusStop = { hooks = setmetatable({}, { __mode = "k" }), down = {} }
+function S.bootstrapCommitLocked()
+    return focusStop.down[S.keys.bootstrapCommit] == true
+end
 function focusStop.dispatch(key, callback)
     if focusStop.down[key] then return end
     focusStop.down[key] = true
     guarded(callback)
+end
+function focusStop.release(key, source)
+    focusStop.down[key] = nil
+    if key == S.keys.bootstrapCommit then
+        if source == "receiver" then S.commitReceiverUps = math.min(1000000, S.commitReceiverUps + 1)
+        elseif source == "focus" then S.commitFocusUps = math.min(1000000, S.commitFocusUps + 1)
+        elseif source == "binding" then S.commitBindingUps = math.min(1000000, S.commitBindingUps + 1) end
+    end
+end
+function focusStop.action()
+    if S.pending and S.armed == S.pending.actionId then
+        executeAction()
+        publishTelemetry()
+    end
 end
 function focusStop.onKeyDown(self, key)
     if not focusStop.hooks[self] then return end
@@ -2327,7 +2617,9 @@ function focusStop.onKeyDown(self, key)
     -- The original EditBox script may already have moved focus. Route this
     -- event once; its binding proxy shares the same down/up ownership.
     if key == S.keys.stop then focusStop.dispatch(key, beginStopBootstrap)
-    elseif S.stopBootstrapActive then
+    elseif key == S.keys.command then focusStop.dispatch(key, beginBootstrap)
+    elseif key == S.keys.action then focusStop.dispatch(key, focusStop.action)
+    elseif S.stopBootstrapActive or S.bootstrapActive then
         if key == S.keys.bootstrapZero then focusStop.dispatch(key, function() appendBootstrap(0) end)
         elseif key == S.keys.bootstrapOne then focusStop.dispatch(key, function() appendBootstrap(1) end)
         elseif key == S.keys.bootstrapCommit then focusStop.dispatch(key, finishBootstrap) end
@@ -2338,7 +2630,7 @@ function focusStop.install(box)
     if not box or focusStop.hooks[box] ~= nil or type(box.HookScript) ~= "function" then return end
     focusStop.hooks[box] = false
     local down = pcall(box.HookScript, box, "OnKeyDown", function(self, key) guarded(focusStop.onKeyDown, self, key) end)
-    local up = pcall(box.HookScript, box, "OnKeyUp", function(_, key) focusStop.down[key] = nil end)
+    local up = pcall(box.HookScript, box, "OnKeyUp", function(_, key) focusStop.release(key, "focus") end)
     focusStop.hooks[box] = down and up
 end
 function focusStop.observe()
@@ -2362,8 +2654,15 @@ end
 closeReceiver = function(reason, quiet)
     if not receiverBox then return end
     local ownedFocus = receiverBox:HasFocus()
+    local hadReceiver = S.receiving or S.receiverReady or S.receiverNonce ~= ""
     S.receiving, S.receiverReady = false, false
     S.transportGeneration, S.receiverNonce, S.receiverDeadline, S.receiverOpenedAt = 0, "", 0, 0
+    -- Key-up can be consumed when commit changed keyboard focus. Its lock
+    -- belongs to this completed nonce; bit and trading-action locks stay owned.
+    if hadReceiver then
+        if focusStop.down[S.keys.bootstrapCommit] then S.commitCloseReleases = math.min(1000000, S.commitCloseReleases + 1) end
+        focusStop.down[S.keys.bootstrapCommit] = nil
+    end
     if reason ~= "done" and reason ~= "diagnostic" then S.receiverReject = reason or "closed" end
     if ownedFocus then receiverBox:ClearFocus() end
     receiverFrame:Hide()
@@ -2379,10 +2678,14 @@ openReceiver = function()
     local focus, supported = currentInputFocus()
     S.transportCounter = S.transportCounter + 1
     S.receiverReject, S.uiBusy = "", false
-    if not supported or (focus and focus ~= receiverBox) then
+    if supported and focus and focus ~= receiverBox and type(focus.ClearFocus) == "function" then
+        pcall(focus.ClearFocus, focus)
+    end
+    local after, verified = currentInputFocus()
+    if not supported or not verified or (after and after ~= receiverBox) then
         S.uiBusy, S.receiverReady = true, false
         S.transportGeneration, S.receiverNonce, S.receiverDeadline, S.receiverOpenedAt = 0, "", 0, 0
-        S.receiverReject = supported and "game_input_busy" or "focus_api_unavailable"
+        S.receiverReject = supported and "receiver_focus_busy" or "focus_api_unavailable"
         publishTelemetry()
         return
     end
@@ -2393,17 +2696,21 @@ openReceiver = function()
     S.receiverMaxUntil, S.receiverDeadline = monotime() + 8, monotime() + 3
     receiverBox:SetText("")
     receiverFrame:Show()
-    receiverBox:SetFocus()
-    S.receiverReady = receiverBox:HasFocus() and true or false
-    if not S.receiverReady then closeReceiver("focus_failed", true) end
+    local focusedOK = pcall(receiverBox.SetFocus, receiverBox)
+    local current, focusSupported = currentInputFocus()
+    S.receiverReady = focusedOK and focusSupported and current == receiverBox and receiverBox:HasFocus() and true or false
+    if not S.receiverReady then S.uiBusy = true; closeReceiver("focus_failed", true) end
     publishTelemetry()
 end
 local function discardBootstrap(reason)
+    S.lastBootstrapBits = #S.bootstrapBuffer
     S.bootstrapActive, S.bootstrapBuffer, S.bootstrapDeadline = false, {}, 0
     S.receiverReject = reason
     publishTelemetry()
 end
 local function discardStopBootstrap(reason)
+    S.stopPickupRun, S.stopMoneyRun = nil, nil
+    S.lastStopBits = #S.stopBootstrapBuffer
     S.stopBootstrapActive, S.stopBootstrapBuffer, S.stopBootstrapDeadline = false, {}, 0
     S.receiverReject = reason
     publishTelemetry()
@@ -2411,8 +2718,17 @@ end
 beginStopBootstrap = function()
     -- This binding can only stop. Neither its first key nor a malformed packet
     -- may leave automatic work running while a focused game input blocks text.
+    -- The first key and the validated HOLDALL both pause. The first clears pickupWait.
+    S.stopPickupRun = S.running and S.ah and S.pickupWait and not DB.transaction and DB.run or nil
+    -- The first stop key clears the phase. Remember whether a timed visit was
+    -- safe at this instant, even if a new query started since the desktop read.
+    S.moneyHold = nil
+    S.stopMoneyRun = S.running and S.ah and not S.pickupWait
+        and (S.phase == "interval" or S.phase == "idle") and not S.reentryContext().blocked and DB.run or nil
     pause(validRun(DB.run) and DB.run.runningIntent ~= false)
     if S.receiving then closeReceiver("stop_bootstrap", true) end
+    if S.bootstrapActive then S.lastBootstrapBits = #S.bootstrapBuffer end
+    if S.stopBootstrapActive then S.lastStopBits = #S.stopBootstrapBuffer end
     S.bootstrapNonce, S.bootstrapBuffer, S.bootstrapActive, S.bootstrapDeadline = "", {}, false, 0
     S.stopBootstrapBuffer, S.stopBootstrapActive = {}, true
     S.stopBootstrapDeadline, S.stopBootstrapMaxUntil = monotime() + 3, monotime() + 15
@@ -2426,6 +2742,7 @@ local function appendStopBootstrap(bit)
     S.stopBootstrapDeadline = math.min(S.stopBootstrapMaxUntil, monotime() + 3)
 end
 local function finishStopBootstrap()
+    S.lastStopBits = #S.stopBootstrapBuffer
     if monotime() >= S.stopBootstrapDeadline or monotime() >= S.stopBootstrapMaxUntil then discardStopBootstrap("stop_bootstrap_timeout"); return end
     local bits, bytes = S.stopBootstrapBuffer, {}
     if #bits < 48 or #bits > 552 or #bits % 8 ~= 0 then discardStopBootstrap("stop_bootstrap_length_mismatch"); return end
@@ -2442,21 +2759,24 @@ local function finishStopBootstrap()
     if (opcode ~= 1 and opcode ~= 2) or #request < 1 or #request > 64 or not request:match("^[A-Za-z0-9_-]+$")
         or adler32(payload) ~= checksum then discardStopBootstrap("stop_bootstrap_invalid_packet"); return end
     S.stopBootstrapActive, S.stopBootstrapBuffer, S.stopBootstrapDeadline = false, {}, 0
+    local money = request:match("^gold_") and S.stopMoneyRun
+    local pickup = money or S.stopPickupRun
+    S.stopPickupRun, S.stopMoneyRun = nil, nil
     command("WAA1|" .. request .. (opcode == 1 and "|STOP" or "|HOLDALL"), true, true)
+    if opcode == 2 and pickup and pickup == DB.run and pickup.runPaused and S.ack == request and Reentry then
+        if money then S.moneyHold = request end
+        Reentry.awaitMailbox()
+    end
     publishTelemetry()
 end
 beginBootstrap = function()
+    S.stopPickupRun, S.stopMoneyRun = nil, nil
+    if S.bootstrapActive then S.lastBootstrapBits = #S.bootstrapBuffer end
+    if S.stopBootstrapActive then S.lastStopBits = #S.stopBootstrapBuffer end
     S.stopBootstrapActive, S.stopBootstrapBuffer, S.stopBootstrapDeadline = false, {}, 0
     if S.receiving then closeReceiver("bootstrap_begin", true) end
     S.bootstrapNonce, S.bootstrapBuffer, S.bootstrapActive, S.bootstrapDeadline = "", {}, false, 0
     S.receiverReject, S.uiBusy = "", false
-    local focus, supported = currentInputFocus()
-    if not supported or focus then
-        S.uiBusy = true
-        S.receiverReject = supported and "game_input_busy" or "focus_api_unavailable"
-        publishTelemetry()
-        return
-    end
     S.bootstrapActive = true
     S.bootstrapDeadline, S.bootstrapMaxUntil = monotime() + 3, monotime() + 15
     publishTelemetry()
@@ -2465,8 +2785,6 @@ appendBootstrap = function(bit)
     if S.stopBootstrapActive then appendStopBootstrap(bit); return end
     if not S.bootstrapActive then return end
     if monotime() >= S.bootstrapDeadline or monotime() >= S.bootstrapMaxUntil then discardBootstrap("bootstrap_timeout"); return end
-    local focus, supported = currentInputFocus()
-    if not supported or focus then discardBootstrap("bootstrap_focus_busy"); return end
     if #S.bootstrapBuffer >= 128 then discardBootstrap("bootstrap_overflow"); return end
     S.bootstrapBuffer[#S.bootstrapBuffer + 1] = bit
     S.bootstrapDeadline = math.min(S.bootstrapMaxUntil, monotime() + 3)
@@ -2474,6 +2792,7 @@ end
 finishBootstrap = function()
     if S.stopBootstrapActive then finishStopBootstrap(); return end
     if not S.bootstrapActive then return end
+    S.lastBootstrapBits = #S.bootstrapBuffer
     if monotime() >= S.bootstrapDeadline or monotime() >= S.bootstrapMaxUntil then discardBootstrap("bootstrap_timeout"); return end
     if #S.bootstrapBuffer ~= 128 then discardBootstrap("bootstrap_length_mismatch"); return end
     local parts = {}
@@ -2557,6 +2876,11 @@ local function buildUI()
     receiverBox:SetScript("OnEditFocusLost", function()
         if S.receiving then guarded(closeReceiver, "focus_lost") end
     end)
+    -- The nonce commit changes focus during key-down, so this box must own
+    -- its matching key-up even when the bounded frame enumeration misses it.
+    receiverBox:SetScript("OnKeyUp", function(_, key) focusStop.release(key, "receiver") end)
+    S.receiverKeyUpInstalled = true
+    focusStop.install(receiverBox)
     receiverFrame:Hide()
     bindingOwner = CreateFrame("Frame", "WAA_BackgroundBindings", UIParent)
     local focusWatcher = CreateFrame("Frame", "WAA_FocusedStopKeys", UIParent)
@@ -2576,10 +2900,10 @@ local function buildUI()
     end
     focusStop.observe()
     local proxies = {}
-    for role, callback in pairs({ action = executeAction, command = beginBootstrap, stop = beginStopBootstrap, diagnostic = exportData, bootstrapZero = function() appendBootstrap(0) end, bootstrapOne = function() appendBootstrap(1) end, bootstrapCommit = finishBootstrap }) do
+    for role, callback in pairs({ action = focusStop.action, command = beginBootstrap, stop = beginStopBootstrap, diagnostic = exportData, bootstrapZero = function() appendBootstrap(0) end, bootstrapOne = function() appendBootstrap(1) end, bootstrapCommit = finishBootstrap }) do
         local fn = callback
-        local publishAfter = role == "action" or role == "diagnostic"
-        local stopRole = role == "stop" or role == "bootstrapZero" or role == "bootstrapOne" or role == "bootstrapCommit"
+        local publishAfter = role == "diagnostic"
+        local stopRole = role == "action" or role == "stop" or role == "bootstrapZero" or role == "bootstrapOne" or role == "bootstrapCommit"
         local keyRole = role
         local b = CreateFrame("Button", "WAA_Background_" .. role, UIParent)
         b:SetSize(1, 1); b:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -8, 8); b:SetAlpha(0)
@@ -2587,7 +2911,7 @@ local function buildUI()
         b:SetScript("OnClick", function(_, _, down)
             if stopRole and down ~= nil then
                 local key = S.keys[keyRole]
-                if down then focusStop.dispatch(key, fn) else focusStop.down[key] = nil end
+                if down then focusStop.dispatch(key, fn) else focusStop.release(key, "binding") end
             else guarded(fn) end
             if publishAfter then guarded(publishTelemetry) end
         end)
@@ -2613,6 +2937,7 @@ local function buildUI()
     SlashCmdList.WAA = function(text)
         if text == "fallback" then guarded(configureKeys, true); publishTelemetry()
         elseif text == "primary" then guarded(configureKeys, false); publishTelemetry()
+        elseif text == "mailview" and Reentry then guarded(Reentry.armMailboxView)
         else panel:Show() end
     end
     panel:Hide()
@@ -2620,6 +2945,9 @@ end
 tick = function()
     if not DB then return end
     local now = monotime()
+    if Reentry then Reentry.tick(now, S.reentryContext()) end
+    if Mail then Mail.tick(now) end
+    if Merchant then Merchant.tick(now) end
     local auctionFrame = _G.AuctionHouseFrame
     if auctionFrame and type(auctionFrame.IsShown) == "function" then
         local ok, visible = pcall(auctionFrame.IsShown, auctionFrame)
@@ -2637,60 +2965,62 @@ tick = function()
         event("movement_observed", 0, 1, 0, "检测到离地（IsFalling）；拍卖行仍开；epoch=" .. epoch())
     end
     S.wasFalling = falling
-    M.tick()
-    if S.verify then
-        local verify = S.verify
-        if verify.transaction ~= DB.transaction then S.verify = nil
-        elseif now >= verify.deadline then recordUnconfirmedSell("上架后八秒内未取得完整确认")
-        elseif verify.nextAttempt and now >= verify.nextAttempt and not S.op and not S.send then
-            verify.attempts, verify.nextAttempt = verify.attempts + 1, nil
-            requestOwned("verify")
+    Market.tick()
+    confirmDelta()
+    S.observePendingDeposits()
+    if not S.send and not DB.transaction and not S.automationStopped and not S.stopMode
+        and (S.apiWaiting or S.pending) then
+        if canSend() and S.apiResumeItem and not Market.busy() then
+            local id, auction = S.apiResumeItem, S.apiResumeAuction
+            S.apiResumeItem, S.apiResumeAuction = nil, nil
+            if auction then requestOwned("cancelnew", auction) else startTargetScan(id) end
         end
     end
-    if S.send and now > S.send.untilTime then
-        if not recordUnconfirmedSell("上架后的只读核验节流等待超时")
-            and (DB.transaction or not recoverRead("接口节流等待超时，稍后重新只读查价。")) then skipAttempt("接口节流等待超时。", DB.transaction ~= nil) end
-    elseif S.send and not S.op and (not M.busy() or M.status == "queued") and (DB.transaction or now >= (S.manualUntil or 0)) and canSend() then
-        local send = S.send
-        S.send = nil
-        S.op = send.extra; S.op.kind, S.op.deadline = send.kind, now + 10
-        ownRead = true
-        local ok, err = pcall(send.fn)
-        ownRead = false
-        if not ok then error(err) end
+    if S.metadataRequest and not S.automationStopped and not S.stopMode and S.ah then
+        if now >= S.metadataRequest.deadline then skipAttempt("物品基础资料5秒内未就绪，跳过本次物品。", false)
+        else S.queueItemSearch(S.metadataRequest.id) end
     end
-    if S.op and now > S.op.deadline then
-        local readOnly = S.op.kind == "search" or S.op.kind == "owned" or S.op.kind == "quote"
-        if not recordUnconfirmedSell("上架提交后的服务器响应超时")
-            and (DB.transaction or not readOnly or not recoverRead("等待只读查询结果超时，稍后重新查价。")) then
-            skipAttempt("等待服务器结果超时，本次提交结果未确认。", DB.transaction ~= nil)
+    if DB.transaction and DB.transaction.kind ~= "cancel" then
+        if now >= (DB.transaction.confirmUntil or now) then skipAttempt("实际钱包或背包变化未在10秒内确认。", true) end
+    else
+        expireReadQueue(now)
+        if S.op and now > S.op.deadline then skipAttempt("等待服务器结果超时。", DB.transaction ~= nil)
+        elseif S.op and S.op.recheckAt and now >= S.op.recheckAt then
+            local op = S.op
+            if op.cancelRequest ~= S.ack or op.cancelPost ~= S.lastPost or not S.running or S.automationStopped
+                or S.stopMode or DB.transaction or DB.unknown or not S.ah or Market.busy() then
+                skipAttempt("撤单核验条件已变化，未撤单。", false)
+            else
+                S.op, op.recheckAt, op.rechecked = nil, nil, true
+                requestOwned("cancelnew", op.auctionId, op)
+            end
         end
     end
     if S.pending and S.pending.kind == "confirm" and (now - S.pending.quotedAt > 15 or not quoteActive()) then
-        DB.scheduleAfter = S.pending.itemId
-        clearPending(); S.notify = "商品报价已过期，重新只读扫描。"; startScan()
+        skipAttempt("商品报价已过期，动作未提交。", false)
     end
     if S.pending and S.pending.cancelNew and now - S.pending.validatedAt > 15 then skipAttempt("定向撤单核验超过15秒，动作未提交。", false) end
-    if S.attemptRetryAt and now >= S.attemptRetryAt and S.running and not S.automationStopped
-        and S.ah and not S.op and not S.send and not S.scanActive and not S.pending and not DB.transaction then
-        S.attemptRetryAt = nil
-        for _, due in pairs(S.attemptAfter or {}) do
-            if due > now then S.attemptRetryAt = math.min(S.attemptRetryAt or due, due) end
-        end
-        planAction()
-    end
-    local readReady = now >= (S.manualUntil or 0) and now >= (S.readRetryAt or 0) and now >= (S.readDeferredUntil or 0)
-    if S.readResume and S.running and S.ah and not S.op and not S.send and not S.scanActive and not DB.unknown and not DB.transaction and readReady then
-        S.readResume, S.readRetryAt = false, nil
-        local nextCycle = S.readDeferredUntil ~= nil
-        if nextCycle then S.readRecoveryCount, S.readDeferredUntil = 0, nil end
-        startScan(nextCycle)
-    elseif S.running and S.ah and not S.op and not S.send and not S.scanActive and now >= S.nextScan and readReady and not DB.unknown and (not S.pending or S.pending.kind ~= "confirm" and not S.pending.cancelNew) then
-        S.readRecoveryCount, S.readDeferredUntil = 0, nil
-        startScan(true)
+    if S.running and not S.stopMode and not S.automationStopped and S.ah and not Market.busy()
+        and not S.op and not S.send and not S.pending and not DB.transaction then
+        if S.readResume then
+            S.readResume = false
+            if S.currentItem then startTargetScan(S.currentItem) else startScan() end
+        elseif S.pickupWait and S.pickupItemId() == 0 then
+            local wait = S.pickupWait
+            S.pickupWait = nil
+            if now >= wait.deadline then
+                wait.retryAt = now + 60
+                S.pickupRetry[wait.id] = wait
+            end
+            S.notify = "继续核实当前物品行情。"
+            S.searchCurrent()
+        elseif S.intervalUntil and now >= S.intervalUntil then
+            S.intervalUntil, S.scanActive = nil, true
+            nextItem()
+        elseif not S.intervalUntil and not S.scanActive and not S.currentItem and now >= S.nextScan then startScan() end
     end
     if statusText then
-        local names = { idle = "等待", scanning = "查价中", ready = "待执行", wait = "等待服务器", error = "已停止" }
+        local names = { idle = "等待", scanning = "查价中", ready = "待执行", wait = "等待服务器", waiting_api = "等待接口就绪", error = "已停止" }
         local actions = { buy = "准备买入", confirm = "确认买入", sell = "发布商品", cancel = "下架挂单" }
         local action = S.pending and (actions[S.pending.kind] .. " " .. item(S.pending.itemId).name .. " ×" .. S.pending.qty) or "无待执行动作"
         statusText:SetText((S.running and "运行" or "暂停") .. " · " .. (S.ah and "拍卖行已打开" or "拍卖行未打开") .. " · " .. (names[S.phase] or S.phase) .. "\n" .. action .. "\n" .. S.notify .. "\n已花费 " .. DB.spent .. " 铜；买入 " .. DB.buyCount .. " 件")
@@ -2701,34 +3031,45 @@ end
 setAuctionHouseVisible = function(visible, force)
     if S.ah == visible and not force then return end
     S.ah = visible
-    if not visible and M.busy() then M.release("cancelled", "拍卖行关闭，采集已取消。") end
+    if not visible then S.readTiming, S.pickupWait = nil, nil end
+    if not visible then S.apiWaiting, S.apiWaitStarted, S.apiResumeItem, S.apiResumeAuction = false, nil, nil, nil end
+    if not visible and Market.busy() then Market.cancel("拍卖行关闭，采集已取消。") end
+    if not visible and not S.running then S.readResume = false end
     if visible then
+        wakeRead()
         S.closedActionId = nil
-        if S.running and not DB.unknown then startScan(true) end
+        if S.running and not DB.unknown and not DB.transaction then
+            if S.currentItem then startTargetScan(S.currentItem) else startScan() end
+        end
     elseif DB.transaction then
-        if not recordUnconfirmedSell("上架等待期间拍卖行关闭") then skipAttempt("交易等待期间拍卖行关闭。", true) end
+        S.notify = "拍卖行已关闭，继续核实已提交订单的实际变化。"
+        confirmDelta()
     else
         local closedActionId = S.running and not DB.unknown and S.pending and S.pending.actionId or nil
         if S.op and S.op.kind == "quote" then resultFor(S.op.intent.actionId, "not_sent") end
         clearPending()
         S.closedActionId = closedActionId
         S.ownedComplete = false
-        for _, rule in ipairs(DB.config.rules) do invalidateMarket(item(rule.itemId), not rule.enabled) end
         S.op, S.send, S.scanActive, S.phase = nil, nil, false, S.automationStopped and S.phase or "wait"; S.notify = S.running and "拍卖行已关闭，等待重新打开；未提交动作已取消。" or "拍卖行已关闭，未提交动作已取消。"
     end
 end
 local function onEvent(eventName, ...)
+    if Reentry and Reentry.event(eventName, ...) then publishTelemetry() end
+    if eventName == "PLAYER_SOFT_INTERACT_CHANGED" or eventName == "GLOBAL_MOUSE_DOWN" then return end
     if eventName == "ADDON_LOADED" then
         if ... ~= ADDON then return end
         WoWAuctionAssistDB = type(WoWAuctionAssistDB) == "table" and WoWAuctionAssistDB or {}
         DB = WoWAuctionAssistDB
+        if Mail then Mail.bind(DB) end
+        if Merchant then Merchant.bind(DB) end
+        if S.inventory then S.inventory.init(DB) end
         if type(DB.config) == "table" then
             for _, rule in ipairs(DB.config.rules) do
                 if not validBuyStages(rule.buyStages) then error("追加买入阶段配置损坏，原配置已保留。") end
             end
         end
-        DB.config = type(DB.config) == "table" and DB.config or { interval = 150, interval_max = 210, budget = 0, rules = {} }
-        if DB.config.interval_max == nil then DB.config.interval_max = DB.config.interval end
+        DB.config = type(DB.config) == "table" and DB.config or { budget = 0, rules = {} }
+        DB.config.interval, DB.config.interval_max = nil, nil
         for _, rule in ipairs(DB.config.rules) do
             migrateRule(rule)
             invalidateMarket(item(rule.itemId), not rule.enabled)
@@ -2748,7 +3089,8 @@ local function onEvent(eventName, ...)
         if DB.scanCycle then ensureScanCycle(false) end
         S.automationStopped = DB.run and DB.run.runPaused == true or false
         settleOldAttempt("重载时旧交易没有确切反馈，按单次失败归档")
-        installReadHooks()
+        if Guardian then Guardian.bind(DB, validRun(DB.run)) end
+        Market.installHook()
         buildUI()
         requestItemNames()
         C_Timer.NewTicker(0.2, function() guarded(tick) end)
@@ -2758,7 +3100,17 @@ local function onEvent(eventName, ...)
         return
     end
     if not DB then return end
-    if eventName == "REPLICATE_ITEM_LIST_UPDATE" then M.updated()
+    if eventName == "PLAYER_LOGOUT" then
+        if Reentry then Reentry.stop() end
+        if Guardian then Guardian.bind(DB, validRun(DB.run)) end
+        return
+    end
+    if Mail then Mail.on_event(eventName, ...) end
+    if Merchant then Merchant.on_event(eventName, ...) end
+    if eventName == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then
+        if S.send and S.send.readTiming and not S.send.readyAt then S.send.readyAt = monotime() end
+        wakeRead()
+    elseif eventName == "REPLICATE_ITEM_LIST_UPDATE" then Market.updated()
     elseif eventName == "GET_ITEM_INFO_RECEIVED" then
         local id, success = ...
         if ruleByID(id) then
@@ -2772,14 +3124,11 @@ local function onEvent(eventName, ...)
         if frameType == Enum.PlayerInteractionType.Auctioneer then setAuctionHouseVisible(eventName == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW") end
     elseif eventName == "OWNED_AUCTIONS_UPDATED" then
         if not S.ah then return end
-        if not DB.transaction and monotime() < (S.manualUntil or 0) then return end
         if S.op and S.op.kind == "owned" then finishOwned()
         else
             local complete, changed = refreshOwnedCache()
             if complete and S.verify and S.verify.transaction == DB.transaction and not S.op and not S.send
                 and monotime() < S.verify.deadline and finishSellVerification() then return end
-            if complete and changed and S.scanActive and S.op and S.op.kind == "search"
-                and (S.op.ownedRevision or 0) ~= (item(S.op.id).ownedRevision or 0) then S.rescan = true end
             if not DB.transaction and not S.scanActive and not S.op and not S.send and (S.phase == "ready" or S.phase == "idle") then
                 if complete and changed and S.running and #DB.config.rules > 0 then
                     local cancelId = S.pending and S.pending.cancelNew and S.pending.auctionId
@@ -2810,15 +3159,18 @@ local function onEvent(eventName, ...)
             local p = S.op.intent
             local rule = ruleByID(p.itemId)
             local stage, remaining = matchingBuyStage(rule, p)
-            if not item(p.itemId).complete then
-                DB.scheduleAfter = p.itemId
-                resultFor(p.actionId, "not_sent")
+            if not item(p.itemId).complete or S.refreshNeeded[p.itemId]
+                or (p.ownedRevision or 0) ~= (item(p.itemId).ownedRevision or 0) then
+                    resultFor(p.actionId, "not_sent")
                 S.op = nil
                 S.notify = "报价期间自有挂单或配置变化，旧行情已失效；重新只读查价。"
                 if S.running then startScan() end
                 return
             end
-            if DB.unknown or DB.transaction or not stage or p.qty > stage.buyBatch or p.qty > remaining or p.generation ~= S.generation or not whole(totalPrice, 1, p.total) or totalPrice > stage.buyMax * p.qty or committedSpent() + totalPrice > DB.config.budget or totalPrice > GetMoney() or not whole(unitPrice, 1, stage.buyMax) then
+            if not stage or not whole(unitPrice, 1, stage.buyMax) then
+                skipAttempt("商品报价单价超过当前阶段买入上限，未购买。", false); return
+            end
+            if DB.unknown or DB.transaction or p.qty > stage.buyBatch or p.qty > remaining or p.generation ~= S.generation or not whole(totalPrice, 1, p.total) or totalPrice > stage.buyMax * p.qty or committedSpent() + totalPrice > DB.config.budget or totalPrice > GetMoney() then
                 skipAttempt("商品报价超出扫描总价、限价或预算，未购买。", false); return
             end
             if not quoteActive() then skipAttempt("商品报价已过期或有效期未知，未购买。", false); return end
@@ -2830,37 +3182,36 @@ local function onEvent(eventName, ...)
         end
     elseif eventName == "COMMODITY_PRICE_UNAVAILABLE" then
         if S.op and S.op.kind == "quote" then skipAttempt("商品报价不可用，未购买。", false) end
-    elseif eventName == "COMMODITY_PURCHASE_SUCCEEDED" then
-        local id = ...
-        if S.op and S.op.kind == "buy" and DB.transaction and (id == nil or id == DB.transaction.itemId) then
-            successTransaction("服务器已确认商品买入。")
-        end
-    elseif eventName == "COMMODITY_PURCHASE_FAILED" then
-        if S.op and S.op.kind == "buy" then skipAttempt("服务器报告商品购买失败。", true) end
+    elseif eventName == "PLAYER_MONEY" or eventName == "BAG_UPDATE_DELAYED" then
+        S.observePendingDeposits()
+        confirmDelta()
+
     elseif eventName == "AUCTION_HOUSE_AUCTION_CREATED" then
-        if S.op and S.op.kind == "sell" and DB.transaction then
-            local createdId = ...
-            if type(createdId) == "number" and createdId > 0 then
+        local tx, createdId = DB.transaction, ...
+        if tx and tx.kind == "sell" then
+            if whole(createdId, 1, 9007199254740991)
+                and not (DB.unconfirmedSellAuctionIds and DB.unconfirmedSellAuctionIds[tostring(createdId)]) then
                 local known = S.ownedByID[createdId]
-                local previousItem = DB.unconfirmedSellAuctionIds and DB.unconfirmedSellAuctionIds[tostring(createdId)]
-                if known and known.itemId ~= DB.transaction.itemId
-                    or previousItem and previousItem ~= DB.transaction.itemId then return end
-                DB.transaction.createdAuctionId = createdId
+                if not known or known.itemId == tx.itemId then tx.createdAuctionId = createdId end
             end
-            S.op = nil; beginSellVerification()
+            tx.serverReceipt = eventName
+            confirmDelta()
         end
     elseif eventName == "AUCTION_CANCELED" then
         if S.op and S.op.kind == "cancel" and DB.transaction then S.op = nil; requestOwned("verify") end
-    elseif eventName == "AUCTION_MULTISELL_FAILURE" then
-        if DB.transaction and not recordUnconfirmedSell("发布接口报告失败，结果未确认") then skipAttempt("发布接口失败，结果未确认。", true) end
-    elseif eventName == "UI_ERROR_MESSAGE" then
-        local code = ...
-        if S.op and (S.op.kind == "quote" or DB.transaction)
-            and not recordUnconfirmedSell("上架期间游戏报告接口错误（代码 " .. tostring(code) .. "）") then
-            skipAttempt("游戏报告接口错误（代码 " .. tostring(code) .. "）。", DB.transaction ~= nil)
+    elseif eventName == "AUCTION_MULTISELL_FAILURE" or eventName == "UI_ERROR_MESSAGE" then
+        if eventName == "AUCTION_MULTISELL_FAILURE" then
+            S.invalidateDepositObservations()
+            if DB.transaction and DB.transaction.kind == "sell" then DB.transaction.depositAmbiguous = true end
         end
+        if DB.transaction then
+            DB.transaction.serverError = eventName
+            confirmDelta()
+        elseif S.op and S.op.kind == "quote" then skipAttempt("游戏报告商品报价错误，未提交购买。", false) end
     end
 end
 local frame = CreateFrame("Frame")
-for _, name in ipairs({ "ADDON_LOADED", "GET_ITEM_INFO_RECEIVED", "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "REPLICATE_ITEM_LIST_UPDATE", "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE", "OWNED_AUCTIONS_UPDATED", "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_SEARCH_RESULTS_ADDED", "ITEM_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_ADDED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_AUCTION_CREATED", "AUCTION_CANCELED", "AUCTION_MULTISELL_FAILURE", "UI_ERROR_MESSAGE" }) do frame:RegisterEvent(name) end
+for _, name in ipairs({ "ADDON_LOADED", "PLAYER_LOGOUT", "PLAYER_MONEY", "BAG_UPDATE_DELAYED", "GET_ITEM_INFO_RECEIVED", "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "REPLICATE_ITEM_LIST_UPDATE", "AUCTION_HOUSE_THROTTLED_SYSTEM_READY", "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE", "OWNED_AUCTIONS_UPDATED", "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_SEARCH_RESULTS_ADDED", "ITEM_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_ADDED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "AUCTION_HOUSE_AUCTION_CREATED", "AUCTION_CANCELED", "AUCTION_MULTISELL_FAILURE", "UI_ERROR_MESSAGE", "MAIL_SHOW", "MAIL_CLOSED", "MAIL_INBOX_UPDATE", "MAIL_SUCCESS", "MAIL_FAILED", "MAIL_OPEN_ALL_CANCELED", "MERCHANT_SHOW", "MERCHANT_CLOSED", "MERCHANT_UPDATE", "PLAYER_ENTERING_WORLD", "PLAYER_LEAVING_WORLD", "PLAYER_TARGET_CHANGED", "PLAYER_REGEN_DISABLED", "PLAYER_DEAD" }) do frame:RegisterEvent(name) end
+frame:RegisterEvent("PLAYER_SOFT_INTERACT_CHANGED")
+frame:RegisterEvent("GLOBAL_MOUSE_DOWN")
 frame:SetScript("OnEvent", function(_, name, ...) guarded(onEvent, name, ...) end)

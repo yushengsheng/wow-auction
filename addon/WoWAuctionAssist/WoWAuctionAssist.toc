@@ -2,6 +2,13 @@
 ## Title: 和平
 ## Notes: 和平万岁
 ## Author: Local
-## Version: 0.6.14
+## Version: 1.0.7
 ## SavedVariables: WoWAuctionAssistDB
+## OptionalDeps: Syndicator
+Mailbox.lua
+Merchant.lua
+Inventory.lua
+Reentry.lua
+Guardian.lua
+AuctionMarket.lua
 WoWAuctionAssist.lua

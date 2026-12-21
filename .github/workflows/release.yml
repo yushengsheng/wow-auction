@@ -42,25 +42,28 @@ jobs:
           "WAA_CONNECTION_TEST_ROOT=$task/connection" >> $env:GITHUB_ENV
           "WAA_UPGRADE_TEST_ROOT=$task/upgrade" >> $env:GITHUB_ENV
           "WAA_UI_TEST_ROOT=$task/ui" >> $env:GITHUB_ENV
-          New-Item -ItemType Directory -Path "$task/ui" | Out-Null
+          "WAA_MARKET_TEST_ROOT=$task/market" >> $env:GITHUB_ENV
+          "WAA_VIAL_TEST_ROOT=$task/vial" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Path "$task/ui", "$task/market", "$task/vial" | Out-Null
       - name: Install pinned build dependency
-        run: python -B -m pip install --disable-pip-version-check --no-cache-dir -r requirements-build.txt
+        run: python -B -m pip install --disable-pip-version-check --no-cache-dir -r tools/requirements-build.txt
       - name: Build verified Lua 5.1 for addon tests
         run: |
-          python -B ci_lua.py --work "测试文件夹/ci/lua"
+          python -B -m tools.ci_lua --work "测试文件夹/ci/lua"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "WAA_LUA_DLL=$env:GITHUB_WORKSPACE/测试文件夹/ci/lua/lua51.dll" >> $env:GITHUB_ENV
       - name: Run full regression including Lua and Tk
-        run: python -B ci_tests.py
-      - name: Build portable distribution from clean checkout
-        run: python -B build_release.py --work "测试文件夹/ci/build" --output "发布"
+        run: python -B -m tools.ci_tests
+      - name: Build offline installer and portable distribution from clean checkout
+        run: python -B -m tools.build_release --work "测试文件夹/ci/build" --output "发布"
       - name: Verify ZIP, provenance, fresh data, and offline runtime
-        run: python -B ci_verify_bundle.py
+        run: python -B -m tools.ci_verify_bundle
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-x64-release
           path: |
             发布/*.zip
+            发布/*.exe
             发布/*.sha256
             测试文件夹/ci/test-results.json
             测试文件夹/ci/bundle-check.json
@@ -72,5 +75,11 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $assets = @(Get-ChildItem -LiteralPath '发布' -File | ForEach-Object FullName)
-          gh release create $env:RELEASE_TAG @assets --verify-tag --latest --title "$env:RELEASE_TAG Windows 便携版" --notes-file RELEASE_NOTES.md
+          $notes = (Get-Content -LiteralPath docs/RELEASE_NOTES.md -Raw -Encoding utf8 -ErrorAction Stop) -split '(?m)^# v', 3
+          if ($notes.Count -lt 2 -or -not $notes[1].StartsWith($env:RELEASE_TAG.Substring(1) + ' ')) {
+            throw "Release notes do not match the tag"
+          }
+          $file = Join-Path $env:TEMP 'release-notes.md'
+          ($notes[1] -split '\r?\n', 2)[1].Trim() | Set-Content -LiteralPath $file -Encoding utf8
+          gh release create $env:RELEASE_TAG @assets --verify-tag --latest --title "$env:RELEASE_TAG Windows 安装版和便携版" --notes-file $file
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
