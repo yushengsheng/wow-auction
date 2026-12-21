@@ -271,6 +271,7 @@ class ReconciliationEntryPointTests(unittest.TestCase):
         client, bridge = Mock(), Mock()
         client.recheck_pending.return_value = confirmed()
         with patch('wow_auction.desktop.load_config', return_value=Config(game_exe="C:/fixture/Wow.exe")), \
+             patch('wow_auction.desktop.resolve_game_exe', return_value="C:/fixture/Wow.exe"), \
              patch('wow_auction.desktop.ControllerLock'), patch('wow_auction.desktop.Ledger', return_value=ledger()), \
              patch('wow_auction.desktop.Journal'), patch('wow_auction.desktop.WindowsBridge', return_value=bridge), \
              patch('wow_auction.desktop.ProtocolClient', return_value=client), contextlib.redirect_stdout(io.StringIO()):

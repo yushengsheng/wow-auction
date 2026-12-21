@@ -118,6 +118,7 @@ class CapabilityRecoveryTests(unittest.TestCase):
         bridge.wait_ready, bridge.close = Mock(), Mock()
         journal, ledger = Mock(), MemoryLedger()
         with patch('wow_auction.desktop.load_config', return_value=config), patch('wow_auction.desktop.ControllerLock'), \
+                patch('wow_auction.desktop.resolve_game_exe', return_value=config.game_exe), \
                 patch('wow_auction.desktop.Ledger', return_value=ledger), patch('wow_auction.desktop.Journal', return_value=journal), \
                 patch('wow_auction.desktop.WindowsBridge', return_value=bridge), contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(desktop.main(["--step"]), 1)

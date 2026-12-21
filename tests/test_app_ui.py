@@ -1504,7 +1504,8 @@ class HiddenTkLayoutTests(unittest.TestCase):
         dialog = self.dialog(0)
         guardian = self.guardian_dialog()
         checks = [widget for widget in self.widgets(self.root) if isinstance(widget, app_ui.ttk.Checkbutton)]
-        self.assertEqual(len(checks), 9)  # Three guardian, four rule, one auto-pickup and one mailbox switch.
+        self.assertEqual(len(checks), 10)  # Three guardian, four rule, one auto-pickup and two mailbox switches.
+        self.assertIn(self.app.mailbox_page.auto_money_check, checks)
         style = app_ui.ttk.Style(self.root)
         def elements(layout):
             for name, options in layout:

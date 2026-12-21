@@ -209,7 +209,7 @@ class FullAppFlowTests(unittest.TestCase):
 
         for patcher in (patch.object(desktop, "F12Listener", side_effect=listener),
                         patch.object(desktop, "WindowsBridge", side_effect=bridge),
-                        patch.object(desktop, "find_game_exe", return_value=str(self.directory / "_forever_" / "Wow.exe")),
+                        patch.object(desktop, "resolve_game_exe", return_value=str(self.directory / "_forever_" / "Wow.exe")),
                         patch.object(app_ui.messagebox, "showerror", self.errors),
                         patch.object(app_ui.messagebox, "askyesno", return_value=True)):
             patcher.start()

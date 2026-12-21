@@ -568,6 +568,7 @@ class AccountingEntryPointTests(unittest.TestCase):
             client, bridge, journal = Mock(), Mock(), Mock()
             client.command.return_value = client.step.return_value = snapshot()
             with patch('wow_auction.desktop.load_config', return_value=current), patch('wow_auction.desktop.ControllerLock'), \
+                 patch('wow_auction.desktop.resolve_game_exe', return_value=current.game_exe), \
                  patch('wow_auction.desktop.Ledger', return_value=MemoryLedger()), patch('wow_auction.desktop.Journal', return_value=journal) as ctor, \
                  patch('wow_auction.desktop.WindowsBridge', return_value=bridge), patch('wow_auction.desktop.ProtocolClient', return_value=client) as protocol, \
                  contextlib.redirect_stdout(io.StringIO()):

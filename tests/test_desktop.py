@@ -1383,6 +1383,7 @@ class F12ListenerTests(unittest.TestCase):
         client.snapshot.side_effect = InputStopped("F12 紧急停止已锁存")
         output = io.StringIO()
         with patch('wow_auction.desktop.load_config', return_value=Config(game_exe="test-only")), \
+             patch('wow_auction.desktop.resolve_game_exe', return_value="test-only"), \
              patch('wow_auction.desktop.ControllerLock', return_value=lock), patch('wow_auction.desktop.WindowsBridge', return_value=bridge), \
              patch('wow_auction.desktop.Ledger'), patch('wow_auction.desktop.Journal'), patch('wow_auction.desktop.ProtocolClient', return_value=client), \
              contextlib.redirect_stdout(output):
