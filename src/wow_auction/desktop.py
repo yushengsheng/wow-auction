@@ -231,9 +231,9 @@ class Driver:
         if enabled:
             self._install_standby = False
 
-    def _reset_auto_mail_money_timer(self, config):
+    def _reset_auto_mail_money_timer(self, config, *, retry=False):
         self._auto_mail_money_notice = False
-        self._auto_mail_money_due = (time.monotonic() + config.mail_money_interval_minutes * 60
+        self._auto_mail_money_due = (time.monotonic() + (60 if retry else config.mail_money_interval_minutes * 60)
                                      if getattr(config, "auto_mail_money", False) else None)
 
     def _auto_mail_money_safe(self, current):
@@ -267,13 +267,7 @@ class Driver:
                 self._auto_mail_money_notice = True
                 self.notify("定时收金币已到点，等待当前操作完成后执行", generation=self.active_generation)
             return False
-        self._auto_mail_money_notice = False
-        success = run_money_collection(self, current)
-        if success:
-            self._reset_auto_mail_money_timer(self.desired_config)
-        else:
-            # Back off the mailbox only. Trading must keep its normal polling cadence.
-            self._auto_mail_money_due = time.monotonic() + 60
+        run_money_collection(self, current)
         return True
 
     def market_status(self):

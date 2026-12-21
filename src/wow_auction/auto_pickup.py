@@ -162,6 +162,7 @@ def run_money_collection(driver, current):
     request = "gold_" + uuid.uuid4().hex
     mailbox_error = None
     held = False
+    collected = False
 
     def cancelled():
         return (not driver.active or driver.stop.is_set() or driver.shutdown.is_set()
@@ -181,6 +182,7 @@ def run_money_collection(driver, current):
                 or hold.get("localSettlementFailed") or hold.get("stopAuditError")):
             raise ValidationError("定时收金币未确认安全暂停，保留待收任务")
         held = True
+        driver._pickup_return = (generation, session, run_id)
         switch.latest_seq = hold["seq"]
         report("定时收金币 · 正在打开邮箱")
         try:
@@ -198,6 +200,7 @@ def run_money_collection(driver, current):
             driver._check_generation()
             if result.get("status") != "done":
                 raise MailboxError(result.get("message") or "未确认收件完成", result)
+            collected = True
             report(result.get("message", "售出金币收取完成"))
         except (MailboxError, ReentryError, BridgeError) as exc:
             mailbox_error = str(exc)
@@ -216,6 +219,7 @@ def run_money_collection(driver, current):
         driver._check_generation()
         if resumed["session"] != session or resumed["runId"] != run_id or not resumed["running"]:
             raise ValidationError("未确认原轮次已恢复")
+        driver._pickup_return = None
         driver.recovering, driver.recovery_reason = False, ""
         driver.wait_since = driver.scan_since = None
         driver._schedule_jump()
@@ -230,3 +234,6 @@ def run_money_collection(driver, current):
         driver.hold()
         driver.notify(("定时收金币返回失败：" if held else "定时收金币暂停失败：") + str(exc))
         return False
+    finally:
+        # A lost return frame must not cause another immediate mailbox visit.
+        driver._reset_auto_mail_money_timer(driver.desired_config, retry=not collected)

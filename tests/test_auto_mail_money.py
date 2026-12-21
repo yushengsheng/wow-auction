@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from wow_auction.auto_pickup import run_money_collection
+from wow_auction.bridge.winbridge import SnapshotUnavailable
 from wow_auction.config import Config
 from wow_auction.desktop import Driver, ValidationError
 from wow_auction.market_service import MarketService
@@ -42,7 +43,7 @@ class AutoMailMoneyFlowTests(unittest.TestCase):
         self.driver = SimpleNamespace(
             config=Config(auto_mail_money=True), active_generation=4, active=True,
             stop=threading.Event(), shutdown=threading.Event(), _run_id="run-1",
-            bridge=Mock(), client=Mock(), mailbox_profit=Mock(), notices=queue.Queue(),
+            bridge=Mock(assert_ready=Mock()), client=Mock(), mailbox_profit=Mock(), notices=queue.Queue(),
             emergency=SimpleNamespace(generation=4, pressed=lambda: False),
             _check_generation=Mock(), _schedule_jump=Mock(), wait_since=None, scan_since=None,
             recovering=False, recovery_reason="", next_poll=0, hold=Mock(), notify=Mock(),
@@ -55,6 +56,8 @@ class AutoMailMoneyFlowTests(unittest.TestCase):
             "session": "session-1", "seq": 9, "runId": "run-1", "running": True,
         }
         self.current = {"session": "session-1", "seq": 1, "runId": "run-1"}
+        self.driver.desired_config = self.driver.config
+        self.driver._reset_auto_mail_money_timer = Driver._reset_auto_mail_money_timer.__get__(self.driver)
 
     def held_frame(self):
         request = self.driver.client.hold_automation.call_args.args[0]
@@ -80,6 +83,26 @@ class AutoMailMoneyFlowTests(unittest.TestCase):
         back.assert_called_once_with(switch, "run-1")
         self.driver.client.command.assert_called_once_with("RESUME", self.driver.config, run_id="run-1",
                                                             guard=self.driver._check_generation, resume_paused=True)
+        self.assertIsNone(self.driver._pickup_return)
+
+    @patch("wow_auction.auto_pickup.MailboxClient")
+    @patch("wow_auction.auto_pickup.return_to_auction", side_effect=[SnapshotUnavailable(), None])
+    @patch("wow_auction.auto_pickup.ReentryClient")
+    def test_lost_return_frame_only_retries_return_and_preserves_next_due(self, entry, back, mailbox):
+        entry.return_value.read.side_effect = self.held_frame
+        mailbox.return_value.execute.return_value = {"status": "done"}
+        with patch("wow_auction.desktop.time.monotonic", return_value=100):
+            with self.assertRaises(SnapshotUnavailable):
+                run_money_collection(self.driver, self.current)
+        self.assertEqual(self.driver._pickup_return, (4, "session-1", "run-1"))
+        self.assertEqual(self.driver._auto_mail_money_due, 3700)
+        self.driver.client.snapshot.return_value = dict(self.held_frame(), execution={"itemId": 3371}, items=[])
+        Driver._poll_once(self.driver)
+        self.assertIsNone(self.driver._pickup_return)
+        self.assertEqual(back.call_count, 2)
+        self.driver.client.command.assert_called_once()
+        self.driver.client.hold_automation.assert_called_once()
+        mailbox.return_value.execute.assert_called_once()
 
     @patch("wow_auction.auto_pickup.return_to_auction", side_effect=ReentryError("return failed"))
     @patch("wow_auction.auto_pickup.MailboxClient")
@@ -88,7 +111,9 @@ class AutoMailMoneyFlowTests(unittest.TestCase):
         switch = entry.return_value
         switch.read.side_effect = self.held_frame
         mailbox.return_value.execute.return_value = {"status": "done", "message": "done"}
-        self.assertFalse(run_money_collection(self.driver, self.current))
+        with patch("wow_auction.desktop.time.monotonic", return_value=100):
+            self.assertFalse(run_money_collection(self.driver, self.current))
+        self.assertEqual(self.driver._auto_mail_money_due, 3700)
         self.driver.hold.assert_called_once_with()
         self.driver.client.command.assert_not_called()
 
@@ -98,7 +123,9 @@ class AutoMailMoneyFlowTests(unittest.TestCase):
     def test_changed_phase_before_hold_does_not_open_mail(self, entry, back, mailbox):
         switch = entry.return_value
         switch.read.side_effect = lambda: {**self.held_frame(), "telemetry": {"moneyHoldReady": False}}
-        self.assertFalse(run_money_collection(self.driver, self.current))
+        with patch("wow_auction.desktop.time.monotonic", return_value=100):
+            self.assertFalse(run_money_collection(self.driver, self.current))
+        self.assertEqual(self.driver._auto_mail_money_due, 160)
         switch.open_mailbox_for_money.assert_not_called()
         mailbox.assert_not_called()
         back.assert_called_once()
@@ -140,11 +167,11 @@ class AutoMailMoneySafePointTests(unittest.TestCase):
             collect.assert_not_called()
             self.assertTrue(Driver._run_auto_mail_money(driver, self.frame()))
             collect.assert_called_once()
-            self.assertGreater(driver._auto_mail_money_due, 0)
 
     @patch("wow_auction.desktop.run_money_collection", return_value=True)
     def test_timer_waits_through_transfer_save_and_trade_then_runs_in_interval(self, collect):
         driver = self.driver()
+        collect.side_effect = lambda worker, frame: worker._reset_auto_mail_money_timer(worker.config)
         with patch("wow_auction.desktop.time.monotonic", return_value=10):
             driver._reset_auto_mail_money_timer(driver.config)
             self.assertFalse(driver._run_auto_mail_money(self.frame()))
